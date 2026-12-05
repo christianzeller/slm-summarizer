@@ -150,6 +150,8 @@ class Harness:
     thinking_now: bool = False
     auto_boosts: int = 0
     auto_think_offs: int = 0
+    call_active: bool = False
+    last_activity: float = 0.0
 
     def __post_init__(self) -> None:
         self.progress = Progress(
@@ -165,9 +167,9 @@ class Harness:
 
     def __enter__(self) -> "Harness":
         self.live = Live(
-            Group(self.progress, self._preview_panel(), self._stats_panel()),
+            _DynamicRender(self),
             console=self.console,
-            refresh_per_second=6,
+            refresh_per_second=4,
         )
         self.live.start()
         return self
@@ -198,10 +200,13 @@ class Harness:
         self.preview_content = ""
         self.preview_thinking = ""
         self.thinking_now = False
+        self.call_active = True
+        self.last_activity = time.monotonic()
         self._refresh()
 
     def token(self, piece: str = "") -> None:
         self.current_tokens += 1
+        self.last_activity = time.monotonic()
         self.thinking_now = False
         if piece:
             self.preview_content += piece
@@ -213,6 +218,7 @@ class Harness:
 
     def think_token(self, piece: str = "") -> None:
         self.current_think_tokens += 1
+        self.last_activity = time.monotonic()
         self.thinking_now = True
         if piece:
             self.preview_thinking += piece
@@ -230,6 +236,7 @@ class Harness:
         label: str,
     ) -> None:
         self.calls += 1
+        self.call_active = False
         self.last_label = label
         self.last_output_tokens = int(usage.get("eval_count") or self.current_tokens)
         eval_s = (usage.get("eval_duration") or 0) / 1e9
@@ -273,11 +280,12 @@ class Harness:
             f"Gesamtzeit {elapsed:.0f}s" + automation
         )
 
+    def _build_render(self):
+        return Group(self.progress, self._preview_panel(), self._stats_panel())
+
     def _refresh(self) -> None:
         if self.live is not None:
-            self.live.update(
-                Group(self.progress, self._preview_panel(), self._stats_panel())
-            )
+            self.live.update(self._build_render())
 
     def _display_text(self) -> str:
         text = THINK_RE.sub("", self.preview_content)
@@ -354,6 +362,17 @@ class Harness:
             f"{self.last_prompt_tps:.1f} tok/s, out {self.last_output_tokens:,} tok @ "
             f"{self.last_output_tps:.1f} tok/s, TTFT {self.last_ttft:.2f}s",
         )
+        if self.call_active:
+            gap = time.monotonic() - self.last_activity
+            gap_label = (
+                f"{gap:.0f}s keine Tokens (Prefill/Modell-Reload?)"
+                if gap > 15
+                else f"{gap:.0f}s"
+            )
+            grid.add_row(
+                "Stillstand",
+                f"[yellow]{gap_label}[/yellow]" if gap > 15 else gap_label,
+            )
         current_total = self.current_tokens + self.current_think_tokens
         current_state = " (denkt)" if self.thinking_now else ""
         grid.add_row(
@@ -376,6 +395,16 @@ class BudgetCutOff(RuntimeError):
     def __init__(self, saw_thinking: bool):
         super().__init__("Antwort bei num_predict abgeschnitten (done_reason=length)")
         self.saw_thinking = saw_thinking
+
+
+class _DynamicRender:
+    """Wird bei jedem Live-Refresh neu gerendert, damit Zeitwerte ticken."""
+
+    def __init__(self, harness: "Harness"):
+        self.harness = harness
+
+    def __rich_console__(self, console, options):
+        yield self.harness._build_render()
 
 
 @dataclass
