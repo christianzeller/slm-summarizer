@@ -27,49 +27,49 @@ THINK_RE = re.compile(r"<think[^>]*>.*?</think\s*>", re.DOTALL | re.IGNORECASE)
 OUTLINE_LINE_RE = re.compile(r"^\s*(\d+)\s*[.)]\s*(.+?)\s*$", re.MULTILINE)
 
 SYSTEM_PROMPT = (
-    "Du bist ein präziser, faktentreuer Assistent für die Verarbeitung langer "
-    "Dokumente. Halte dich exakt an die Aufgabe, erfinde nichts und füge keine "
-    "Informationen hinzu, die nicht in den Quellen stehen. Antworte ohne "
-    "Meta-Kommentare, nur mit dem verlangten Ergebnis."
+    "You are a precise, fact-faithful assistant for processing long documents. "
+    "Follow the task exactly, invent nothing, and do not add information that "
+    "is not present in the sources. Respond without meta-commentary, only with "
+    "the requested result."
 )
 
-MAP_PROMPT = """Fasse den folgenden Abschnitt eines längeren Dokuments so detailliert wie möglich zusammen.
-Behalte alle wichtigen Fakten, Zahlen, Namen, Datumsangaben, Argumente und Schlussfolgerungen.
-Schreibe in {language}, etwa 200 bis 500 Wörter.
+MAP_PROMPT = """Summarize the following section of a longer document in as much detail as possible.
+Keep all important facts, numbers, names, dates, arguments, and conclusions.
+Write in {language}, roughly 200 to 500 words.
 {goal_block}
---- ABSCHNITT ---
+--- SECTION ---
 {chunk}
 """
 
-REDUCE_PROMPT = """Die folgenden Teil-Zusammenfassungen stammen aus einem längeren Dokument.
-Kombiniere sie zu einer einzigen zusammenhängenden Zusammenfassung, die alle Fakten erhält.
-Entferne ausschließlich Wiederholungen, kürze keine Inhalte weg.
-Schreibe in {language}.
+REDUCE_PROMPT = """The following partial summaries come from a longer document.
+Combine them into one single coherent summary that preserves all facts.
+Remove only repetitions, do not cut away any content.
+Write in {language}.
 {goal_block}
---- TEIL-ZUSAMMENFASSUNGEN ---
+--- PARTIAL SUMMARIES ---
 {summaries}
 """
 
-OUTLINE_PROMPT = """Du erhältst zusammengefasste Inhalte eines langen Dokuments.
-Erstelle eine nummerierte Gliederung für eine ausführliche Zusammenfassung mit 6 bis 12 Abschnitten.
-Jede Zeile muss exakt diesem Format folgen:
-N. Titel des Abschnitts — kurze Beschreibung des Abschnittsinhalts in einem Satz.
-Die Gliederung muss sämtliche Inhalte vollständig abdecken, nichts weglassen.
-Schreibe in {language}.
+OUTLINE_PROMPT = """You receive summarized content of a long document.
+Create a numbered outline for a detailed summary with 6 to 12 sections.
+Every line must follow exactly this format:
+N. Section title — short description of the section content in one sentence.
+The outline must cover all content completely, omit nothing.
+Write in {language}.
 {goal_block}
---- INHALTE ---
+--- CONTENT ---
 {summaries}
 """
 
-EXPAND_PROMPT = """Verfasse auf Grundlage der INHALTE den Abschnitt "{title}" einer ausführlichen Zusammenfassung eines Dokuments.
-Beschreibung dieses Abschnitts: {description}
-Gesamte Gliederung (nur zur Orientierung — schreibe ausschließlich den Abschnitt "{title}"):
+EXPAND_PROMPT = """Based on the CONTENT, write the section "{title}" of a detailed summary of a document.
+Description of this section: {description}
+Complete outline (for orientation only — write ONLY the section "{title}"):
 {outline}
-Schreibe in {language}, etwa {min_words} bis {max_words} Wörter, als fließender Markdown-Text.
-Beginne mit der Überschrift "## {title}".
-Nutze alle relevanten Fakten aus den INHALTEN, erfinde keine neuen. Keine Wiederholung der Gliederung selbst, kein Meta-Kommentar.
+Write in {language}, roughly {min_words} to {max_words} words, as flowing Markdown text.
+Start with the heading "## {title}".
+Use all relevant facts from the CONTENT, invent nothing new. Do not repeat the outline itself, no meta-commentary.
 {goal_block}
---- INHALTE ---
+--- CONTENT ---
 {summaries}
 """
 
@@ -85,7 +85,7 @@ def strip_think(text: str) -> str:
 def goal_block(goal: str | None) -> str:
     if not goal:
         return ""
-    return f"\nWICHTIG — Ziel des Nutzers, bei der Aufgabe berücksichtigen: {goal}\n"
+    return f"\nIMPORTANT — goal of the user, take into account for this task: {goal}\n"
 
 
 @dataclass
