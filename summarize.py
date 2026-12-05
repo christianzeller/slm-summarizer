@@ -289,15 +289,21 @@ class LLM:
     chars_per_token: int = 4
     max_retries: int = 3
     think: bool = False
+    cooldown_s: float = 1.0
+    cooldown_calls: int = 10
+    cooldown_long_s: float = 8.0
 
     def __post_init__(self) -> None:
         self._think_active: bool | None = self.think
+        self._call_count: int = 0
 
     def chat(self, prompt: str, label: str = "Modellaufruf") -> str:
         last_error: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
-                return self._stream_once(prompt, label)
+                result = self._stream_once(prompt, label)
+                self._apply_cooldown()
+                return result
             except Exception as exc:
                 if self._think_active is not None and "think" in str(exc).lower():
                     self._think_active = None
@@ -315,6 +321,19 @@ class LLM:
         raise RuntimeError(
             f"Modellaufruf nach {self.max_retries} Versuchen fehlgeschlagen: {last_error}"
         )
+
+    def _apply_cooldown(self) -> None:
+        self._call_count += 1
+        if self.cooldown_calls > 0 and self._call_count % self.cooldown_calls == 0:
+            pause = self.cooldown_long_s
+            kind = "lange Pause"
+        else:
+            pause = self.cooldown_s
+            kind = "Pause"
+        if pause <= 0:
+            return
+        self.ui.console.print(f"[dim]Server-{kind} ({self._call_count} Aufrufe): {pause:.1f}s …[/dim]")
+        time.sleep(pause)
 
     def _stream_once(self, prompt: str, label: str) -> str:
         self.ui.begin_call(label)
@@ -537,6 +556,24 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Thinking-Modus des Modells aktivieren (Standard: aus)",
     )
+    parser.add_argument(
+        "--cooldown",
+        type=float,
+        default=1.0,
+        help="Pause nach jedem Modellaufruf in Sekunden (0 = aus)",
+    )
+    parser.add_argument(
+        "--cooldown-calls",
+        type=int,
+        default=10,
+        help="Alle N Aufrufe eine laengere Pause einlegen (0 = nie)",
+    )
+    parser.add_argument(
+        "--cooldown-long",
+        type=float,
+        default=8.0,
+        help="Laenge der laengeren Pause alle --cooldown-calls Aufrufe in Sekunden",
+    )
     return parser.parse_args()
 
 
@@ -559,6 +596,9 @@ def main() -> None:
             ui=ui,
             chars_per_token=args.chars_per_token,
             think=args.think,
+            cooldown_s=args.cooldown,
+            cooldown_calls=args.cooldown_calls,
+            cooldown_long_s=args.cooldown_long,
         )
 
         ui.console.print("[bold blue]Schritt 1/4:[/bold blue] Chunks zusammenfassen (Map)")

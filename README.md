@@ -109,6 +109,9 @@ Progress messages go to `stderr`.
 | `--chars-per-token` | `4` | Rough characters-per-token conversion |
 | `--timeout` | `600` | Timeout per model call (seconds) |
 | `--think` | off | Enable the model's thinking mode (Qwen3 etc.) |
+| `--cooldown` | `1.0` | Pause after each model call in seconds (0 = off) |
+| `--cooldown-calls` | `10` | Insert a longer pause every N calls (0 = never) |
+| `--cooldown-long` | `8.0` | Length of that longer pause in seconds |
 
 While running, a live harness shows overall progress, the current call, and
 model statistics: TTFT, prefill and output tokens, and tok/s rates (per call
@@ -147,6 +150,12 @@ uv run summarize.py book.txt \
   `--chars-per-token` (default 4). For text with many umlauts/long words, `3`
   is more realistic — the estimate only affects chunk sizes, not the hard
   context limit enforced by Ollama.
+- **Server cooling:** By default the script pauses 1s after every call and
+  8s after every 10th call so the server can free memory and cool down —
+  useful for small hosts running hot under sustained load. Disable with
+  `--cooldown 0`. As a stronger server-side measure, Ollama's `keep_alive`
+  option (e.g. unloading the model between calls) trades reload time for
+  freed VRAM.
 - **Thinking mode:** Disabled by default — for summarization it mainly costs
   time without improving quality. Enable it with `--think` (requires Ollama
   0.9+; older servers are handled gracefully and the option is skipped). If a
