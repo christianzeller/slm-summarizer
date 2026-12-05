@@ -435,7 +435,7 @@ class LLM:
         think_off_tried = False
         for attempt in range(1, self.max_retries + 1):
             think_enabled = (
-                self._think_active is not None
+                bool(self._think_active)
                 and phase in self.think_phases
                 and not think_off_tried
             )
