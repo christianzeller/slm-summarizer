@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import textwrap
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -257,12 +258,19 @@ class Harness:
         return text
 
     def _preview_panel(self) -> Panel:
-        width = max(20, self.console.width - 6)
-        lines = [line[:width] for line in self._display_text().splitlines() if line.strip()]
-        visible = lines[-3:]
-        if not visible:
-            visible = ["…"]
-        rows = [f"[dim]{escape(line)}[/dim]" for line in visible[:-1]]
+        width = max(20, self.console.width - 8)
+        wrapped: list[str] = []
+        for line in self._display_text().splitlines():
+            wrapped.extend(
+                textwrap.wrap(line, width=width, break_long_words=True) or [""]
+            )
+        visible = wrapped[-3:] or ["…"]
+        rows: list[str] = []
+        older = visible[:-1]
+        older_styles = ["dim", "color(244)"]
+        for index, line in enumerate(older):
+            style = older_styles[index - len(older)] if len(older) <= 2 else "dim"
+            rows.append(f"[{style}]{escape(line)}[/]")
         rows.append(f"{escape(visible[-1])}[bold cyan]▌[/bold cyan]")
         body = "\n".join(rows)
         return Panel(
