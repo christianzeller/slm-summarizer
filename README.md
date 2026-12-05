@@ -115,9 +115,13 @@ Progress messages go to `stderr`.
 | `--cooldown-long` | `8.0` | Length of that longer pause in seconds |
 
 While running, a live harness shows overall progress, a real-time preview of
-the generated text (last few lines, typed as they stream in), and model
-statistics: TTFT, prefill and output tokens, and tok/s rates (per call and
-cumulative).
+the generated text (last few lines, typed as they stream in — the thinking
+phase is shown separately in italics while it runs), and model statistics:
+TTFT, prefill and output tokens (thinking and content counted separately for
+the current call), and tok/s rates (per call and cumulative). If a model
+spends its entire output budget on thinking, the call fails with a clear
+error naming `done_reason=length` and the fix (`--num-predict` up, or drop
+the phase from `--think-phases`).
 
 ### Examples
 

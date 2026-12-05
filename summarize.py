@@ -144,7 +144,10 @@ class Harness:
     last_ttft: float = 0.0
     current_label: str = "-"
     current_tokens: int = 0
-    preview_text: str = ""
+    current_think_tokens: int = 0
+    preview_content: str = ""
+    preview_thinking: str = ""
+    thinking_now: bool = False
 
     def __post_init__(self) -> None:
         self.progress = Progress(
@@ -189,18 +192,32 @@ class Harness:
     def begin_call(self, label: str) -> None:
         self.current_label = label
         self.current_tokens = 0
-        self.preview_text = ""
+        self.current_think_tokens = 0
+        self.preview_content = ""
+        self.preview_thinking = ""
+        self.thinking_now = False
         self._refresh()
 
     def token(self, piece: str = "") -> None:
         self.current_tokens += 1
+        self.thinking_now = False
         if piece:
-            self.preview_text += piece
-            if len(self.preview_text) > 4000:
-                self.preview_text = self.preview_text[-2000:]
+            self.preview_content += piece
+            if len(self.preview_content) > 4000:
+                self.preview_content = self.preview_content[-2000:]
             self._refresh()
         elif self.current_tokens % 25 == 0:
             self._refresh()
+
+    def think_token(self, piece: str = "") -> None:
+        self.current_think_tokens += 1
+        self.thinking_now = True
+        if piece:
+            self.preview_thinking += piece
+            if len(self.preview_thinking) > 2000:
+                self.preview_thinking = self.preview_thinking[-1000:]
+            if self.current_think_tokens % 10 == 0:
+                self._refresh()
 
     def end_call(
         self,
@@ -255,7 +272,7 @@ class Harness:
             )
 
     def _display_text(self) -> str:
-        text = THINK_RE.sub("", self.preview_text)
+        text = THINK_RE.sub("", self.preview_content)
         idx = text.lower().find("<think")
         if idx != -1:
             text = text[:idx] + "… [denkt] …"
@@ -263,23 +280,37 @@ class Harness:
 
     def _preview_panel(self) -> Panel:
         width = max(20, self.console.width - 8)
+        thinking_view = self.thinking_now and not self._display_text().strip()
+        if thinking_view:
+            source = self.preview_thinking
+        else:
+            source = self._display_text()
         wrapped: list[str] = []
-        for line in self._display_text().splitlines():
+        for line in source.splitlines():
             wrapped.extend(
                 textwrap.wrap(line, width=width, break_long_words=True) or [""]
             )
         visible = wrapped[-3:] or ["…"]
         rows: list[str] = []
-        older = visible[:-1]
-        older_styles = ["dim", "color(244)"]
-        for index, line in enumerate(older):
-            style = older_styles[index - len(older)] if len(older) <= 2 else "dim"
-            rows.append(f"[{style}]{escape(line)}[/]")
-        rows.append(f"{escape(visible[-1])}[bold cyan]▌[/bold cyan]")
+        title_suffix = ""
+        if thinking_view:
+            for line in visible[:-1]:
+                rows.append(f"[dim italic]{escape(line)}[/dim italic]")
+            rows.append(
+                f"[dim italic]{escape(visible[-1])}[/dim italic][bold cyan]…[/bold cyan]"
+            )
+            title_suffix = " · denkt"
+        else:
+            older = visible[:-1]
+            older_styles = ["dim", "color(244)"]
+            for index, line in enumerate(older):
+                style = older_styles[index - len(older)] if len(older) <= 2 else "dim"
+                rows.append(f"[{style}]{escape(line)}[/]")
+            rows.append(f"{escape(visible[-1])}[bold cyan]▌[/bold cyan]")
         body = "\n".join(rows)
         return Panel(
             body,
-            title=f"[bold cyan]Live[/bold cyan] {self.current_label}",
+            title=f"[bold cyan]Live[/bold cyan] {self.current_label}{title_suffix}",
             border_style="cyan",
             box=box.ROUNDED,
         )
@@ -315,7 +346,14 @@ class Harness:
             f"{self.last_prompt_tps:.1f} tok/s, out {self.last_output_tokens:,} tok @ "
             f"{self.last_output_tps:.1f} tok/s, TTFT {self.last_ttft:.2f}s",
         )
-        grid.add_row("Aktuell", f"{self.current_label} — {self.current_tokens} tok")
+        current_total = self.current_tokens + self.current_think_tokens
+        current_state = " (denkt)" if self.thinking_now else ""
+        grid.add_row(
+            "Aktuell",
+            f"{self.current_label} — {current_total} tok "
+            f"({self.current_think_tokens} Denken / {self.current_tokens} Text)"
+            f"{current_state}",
+        )
         return Panel(
             grid,
             title="[bold]SLM Summarizer[/bold]",
@@ -409,6 +447,8 @@ class LLM:
         ttft: float | None = None
         parts: list[str] = []
         usage: dict = {}
+        done_reason: str | None = None
+        saw_thinking = False
         try:
             try:
                 stream = self.client.chat(**kwargs)
@@ -417,13 +457,20 @@ class LLM:
                 stream = self.client.chat(**kwargs)
             for chunk in stream:
                 message = _get(chunk, "message", {})
+                thinking = _get(message, "thinking", "") or ""
                 content = _get(message, "content", "") or ""
+                if thinking:
+                    if ttft is None:
+                        ttft = time.monotonic() - start
+                    saw_thinking = True
+                    self.ui.think_token(thinking)
                 if content:
                     if ttft is None:
                         ttft = time.monotonic() - start
                     parts.append(content)
                     self.ui.token(content)
                 if _get(chunk, "done", False):
+                    done_reason = _get(chunk, "done_reason")
                     usage = {key: _get(chunk, key) for key in USAGE_KEYS}
         finally:
             elapsed = time.monotonic() - start
@@ -436,7 +483,21 @@ class LLM:
             )
         text = strip_think("".join(parts))
         if not text:
-            raise RuntimeError("leere Antwort vom Modell")
+            if done_reason == "length":
+                hint = (
+                    " Die Denkphase hat das Output-Budget aufgebraucht - "
+                    "erhoehe --num-predict oder nimm die Phase aus --think-phases."
+                    if saw_thinking
+                    else ""
+                )
+                raise RuntimeError(
+                    f"Antwort bei num_predict abgeschnitten (done_reason=length), "
+                    f"bevor Inhalt entstand.{hint}"
+                )
+            raise RuntimeError(
+                "leere Antwort vom Modell"
+                + (" (nur Denkphase empfangen, kein Antwortinhalt)" if saw_thinking else "")
+            )
         return text
 
 
