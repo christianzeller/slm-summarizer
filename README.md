@@ -113,9 +113,10 @@ Progress messages go to `stderr`.
 | `--cooldown-calls` | `10` | Insert a longer pause every N calls (0 = never) |
 | `--cooldown-long` | `8.0` | Length of that longer pause in seconds |
 
-While running, a live harness shows overall progress, the current call, and
-model statistics: TTFT, prefill and output tokens, and tok/s rates (per call
-and cumulative).
+While running, a live harness shows overall progress, a real-time preview of
+the generated text (last few lines, typed as they stream in), and model
+statistics: TTFT, prefill and output tokens, and tok/s rates (per call and
+cumulative).
 
 ### Examples
 

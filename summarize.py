@@ -31,6 +31,7 @@ from rich.progress import (
     TimeElapsedColumn,
 )
 from rich.table import Table
+from rich.markup import escape
 
 try:
     from ollama import Client
@@ -138,6 +139,7 @@ class Harness:
     last_ttft: float = 0.0
     current_label: str = "-"
     current_tokens: int = 0
+    preview_text: str = ""
 
     def __post_init__(self) -> None:
         self.progress = Progress(
@@ -153,7 +155,7 @@ class Harness:
 
     def __enter__(self) -> "Harness":
         self.live = Live(
-            Group(self.progress, self._stats_panel()),
+            Group(self.progress, self._preview_panel(), self._stats_panel()),
             console=self.console,
             refresh_per_second=6,
         )
@@ -182,11 +184,17 @@ class Harness:
     def begin_call(self, label: str) -> None:
         self.current_label = label
         self.current_tokens = 0
+        self.preview_text = ""
         self._refresh()
 
-    def token(self) -> None:
+    def token(self, piece: str = "") -> None:
         self.current_tokens += 1
-        if self.current_tokens % 25 == 0:
+        if piece:
+            self.preview_text += piece
+            if len(self.preview_text) > 4000:
+                self.preview_text = self.preview_text[-2000:]
+            self._refresh()
+        elif self.current_tokens % 25 == 0:
             self._refresh()
 
     def end_call(
@@ -237,7 +245,32 @@ class Harness:
 
     def _refresh(self) -> None:
         if self.live is not None:
-            self.live.update(Group(self.progress, self._stats_panel()))
+            self.live.update(
+                Group(self.progress, self._preview_panel(), self._stats_panel())
+            )
+
+    def _display_text(self) -> str:
+        text = THINK_RE.sub("", self.preview_text)
+        idx = text.lower().find("<think")
+        if idx != -1:
+            text = text[:idx] + "… [denkt] …"
+        return text
+
+    def _preview_panel(self) -> Panel:
+        width = max(20, self.console.width - 6)
+        lines = [line[:width] for line in self._display_text().splitlines() if line.strip()]
+        visible = lines[-3:]
+        if not visible:
+            visible = ["…"]
+        rows = [f"[dim]{escape(line)}[/dim]" for line in visible[:-1]]
+        rows.append(f"{escape(visible[-1])}[bold cyan]▌[/bold cyan]")
+        body = "\n".join(rows)
+        return Panel(
+            body,
+            title=f"[bold cyan]Live[/bold cyan] {self.current_label}",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
 
     def _stats_panel(self) -> Panel:
         elapsed = time.monotonic() - self.started
@@ -366,7 +399,7 @@ class LLM:
                     if ttft is None:
                         ttft = time.monotonic() - start
                     parts.append(content)
-                    self.ui.token()
+                    self.ui.token(content)
                 if _get(chunk, "done", False):
                     usage = {key: _get(chunk, key) for key in USAGE_KEYS}
         finally:
