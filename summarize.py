@@ -155,6 +155,9 @@ class Harness:
     salvage_calls: int = 0
     salvage_answer_tokens: int = 0
     salvage_seconds: float = 0.0
+    continues: int = 0
+    continue_tokens: int = 0
+    continue_seconds: float = 0.0
     call_active: bool = False
     last_activity: float = 0.0
 
@@ -285,11 +288,18 @@ class Harness:
                 f"(Antwort-Call: {self.salvage_answer_tokens:,} tok, "
                 f"{self.salvage_seconds:.1f}s)"
             )
+        continued = ""
+        if self.continues:
+            continued = (
+                f" · Fortsetzung: {self.continues}x "
+                f"(Call 2: {self.continue_tokens:,} tok, "
+                f"{self.continue_seconds:.1f}s)"
+            )
         return (
             f"Aufrufe: {self.calls} · Prefill {self.prompt_tokens:,} tok @ "
             f"{avg_prompt_tps:.1f} tok/s · Output {self.output_tokens:,} tok @ "
             f"{avg_output_tps:.1f} tok/s · Ø TTFT {avg_ttft:.2f}s · "
-            f"Gesamtzeit {elapsed:.0f}s" + automation + salvage
+            f"Gesamtzeit {elapsed:.0f}s" + automation + salvage + continued
         )
 
     def _build_render(self):
@@ -374,6 +384,12 @@ class Harness:
                 f"[yellow]{self.salvage_calls}x[/yellow] · Antwort-Call "
                 f"{self.salvage_answer_tokens:,} tok · {self.salvage_seconds:.1f}s",
             )
+        if self.continues:
+            grid.add_row(
+                "Fortsetzung",
+                f"[yellow]{self.continues}x[/yellow] · Call 2 "
+                f"{self.continue_tokens:,} tok · {self.continue_seconds:.1f}s",
+            )
         grid.add_row(
             "Letzter Aufruf",
             f"{self.last_label} — in {self.last_prompt_tokens:,} tok @ "
@@ -415,11 +431,15 @@ class BudgetCutOff(RuntimeError):
         saw_thinking: bool,
         thinking_text: str = "",
         think_tokens: int = 0,
+        partial_text: str = "",
+        partial_tokens: int = 0,
     ):
         super().__init__("Antwort bei num_predict abgeschnitten (done_reason=length)")
         self.saw_thinking = saw_thinking
         self.thinking_text = thinking_text
         self.think_tokens = think_tokens
+        self.partial_text = partial_text
+        self.partial_tokens = partial_tokens
 
 
 class _DynamicRender:
@@ -459,6 +479,7 @@ class LLM:
         boost_tried = False
         think_off_tried = False
         salvage_tried = False
+        continuation_tried = False
         for attempt in range(1, self.max_retries + 1):
             think_enabled = (
                 bool(self._think_active)
@@ -471,6 +492,42 @@ class LLM:
                 return result
             except BudgetCutOff as exc:
                 last_error = exc
+                if exc.partial_text and not continuation_tried:
+                    continuation_tried = True
+                    self.ui.console.print(
+                        "[yellow]Automatik: Antwort bei num_predict abgeschnitten "
+                        + EM
+                        + f" Call 2 schreibt den Text fuer {label} weiter.[/yellow]"
+                    )
+                    start_continue = time.monotonic()
+                    try:
+                        continuation = self._continue_call(
+                            prompt, label, exc, effective_predict
+                        )
+                        self._record_continue(
+                            exc.partial_tokens, time.monotonic() - start_continue
+                        )
+                        self._apply_cooldown()
+                        return self._join_continuation(exc.partial_text, continuation)
+                    except BudgetCutOff as exc2:
+                        joined = self._join_continuation(
+                            exc.partial_text, exc2.partial_text or ""
+                        )
+                        self.ui.console.print(
+                            "[yellow]Fortsetzung erneut abgeschnitten "
+                            + EM
+                            + " verwende den erweiterten Text (Ende kann fehlen).[/yellow]"
+                        )
+                        return joined
+                    except Exception as exc2:
+                        self.ui.console.print(
+                            "[yellow]Fortsetzung fehlgeschlagen ("
+                            + str(exc2)
+                            + ") "
+                            + EM
+                            + " verwende den bis dahin erzeugten Text.[/yellow]"
+                        )
+                        return exc.partial_text
                 if (
                     exc.saw_thinking
                     and exc.thinking_text
@@ -686,20 +743,20 @@ class LLM:
         label: str,
         num_predict: int,
         think_enabled: bool,
-        salvage_thinking: str | None = None,
+        assistant_prefix: str | None = None,
     ) -> str:
-        display_label = label + (" (Antwort)" if salvage_thinking else "")
+        display_label = label + (" (Antwort)" if assistant_prefix else "")
         self.ui.begin_call(display_label)
         start = time.monotonic()
         messages: list[dict] = [
             {"role": "system", "content": self._system_prompt(think_enabled)},
             {"role": "user", "content": prompt},
         ]
-        if salvage_thinking is not None:
+        if assistant_prefix is not None:
             messages.append(
                 {
                     "role": "assistant",
-                    "content": "<think" + ">\n" + salvage_thinking.strip() + "\n</think" + ">\n\n",
+                    "content": assistant_prefix,
                 }
             )
         kwargs: dict = {
@@ -747,7 +804,7 @@ class LLM:
                 usage,
                 elapsed,
                 ttft,
-                estimate_tokens(prompt + (salvage_thinking or ""), self.chars_per_token),
+                estimate_tokens(prompt + (assistant_prefix or ""), self.chars_per_token),
                 display_label,
             )
         text = strip_think("".join(parts))
@@ -762,6 +819,14 @@ class LLM:
                 "leere Antwort vom Modell"
                 + (" (nur Denkphase empfangen, kein Antwortinhalt)" if saw_thinking else "")
             )
+        if done_reason == "length":
+            raise BudgetCutOff(
+                saw_thinking,
+                thinking_text="".join(thinking_parts),
+                think_tokens=self.ui.current_think_tokens,
+                partial_text=text,
+                partial_tokens=self.ui.current_tokens,
+            )
         return text
 
     def _salvage_call(
@@ -769,9 +834,42 @@ class LLM:
     ) -> tuple[str, float]:
         start = time.monotonic()
         result = self._stream_once(
-            prompt, label, num_predict, False, salvage_thinking=thinking_text
+            prompt, label, num_predict, False, assistant_prefix=self._closed_think(thinking_text)
         )
         return result, time.monotonic() - start
+
+    def _closed_think(self, thinking_text: str) -> str:
+        return "<think" + ">\n" + thinking_text.strip() + "\n</think" + ">\n\n"
+
+    def _continue_call(
+        self, prompt: str, label: str, exc: BudgetCutOff, num_predict: int
+    ) -> str:
+        prefix = self._closed_think(exc.thinking_text) if exc.thinking_text else ""
+        prefix += exc.partial_text
+        return self._stream_once(
+            prompt, label, num_predict, False, assistant_prefix=prefix
+        )
+
+    @staticmethod
+    def _join_continuation(partial: str, continuation: str) -> str:
+        if not continuation:
+            return partial
+        max_check = min(120, len(partial), len(continuation))
+        for size in range(max_check, 5, -1):
+            if partial[-size:] == continuation[:size]:
+                return partial + continuation[size:]
+        return partial + continuation
+
+    def _record_continue(self, partial_tokens: int, elapsed_s: float) -> None:
+        self.ui.continues += 1
+        self.ui.continue_tokens += self.ui.last_output_tokens
+        self.ui.continue_seconds += elapsed_s
+        self.ui.console.print(
+            "[yellow]Fortsetzung "
+            + EM
+            + f" Call 1 (Antwort-Teil): {partial_tokens} tok, Call 2 (Weiter): "
+            f"{self.ui.last_output_tokens} tok, {elapsed_s:.1f}s[/yellow]"
+        )
 
     def _record_salvage(self, think_tokens: int, elapsed_s: float) -> None:
         self.ui.salvage_calls += 1

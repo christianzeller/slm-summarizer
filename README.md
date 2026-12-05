@@ -209,12 +209,21 @@ the budget value:
 
 ### Other cut-offs and small devices
 
-If a call without thinking is cut off (e.g. a genuinely long expansion
-answer), the script retries it once with `num_predict` doubled (capped by the
-remaining context headroom and `--max-num-predict`). Every automatic measure
-is printed in yellow and counted in the stats panel and the final summary
-line. Escalations only apply to the affected call; your CLI parameters stay
-untouched.
+If a call is cut off **after** answer text has already been produced (the
+thinking phase was done, but the answer ran into the limit), the script does
+not silently accept the truncated text: a continuation call appends the
+closed thinking block plus the partial answer as an assistant message and
+lets the model write on with a fresh output budget. The pieces are joined
+(overlapping repeats are removed). If the continuation is cut off again or
+fails, the script keeps the text produced so far and prints a yellow warning
+instead of aborting the whole run.
+
+If a call without thinking is cut off *before* any answer text arrives, the
+script retries it once with `num_predict` doubled (capped by the remaining
+context headroom and `--max-num-predict`). Every automatic measure is
+printed in yellow and counted in the stats panel and the final summary line
+(`Fortsetzung` / continuation calls included). Escalations only apply to the
+affected call; your CLI parameters stay untouched.
 
 On small devices (e.g. a Jetson with unified memory) a very large
 `num_predict` can exhaust memory and crash the model runner. Set
