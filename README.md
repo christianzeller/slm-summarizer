@@ -2,7 +2,7 @@
 
 Produces detailed, long summaries (several thousand words) from long documents
 using a small local model served by [Ollama](https://ollama.com/) — for example
-`qwen3:4b`, but any chat model available on your Ollama server works
+`qwen3.5:4b`, but any chat model available on your Ollama server works
 (`llama3.2`, `gemma3`, `phi4-mini`, ...). The model is just an example; the
 pipeline is model-agnostic.
 
@@ -36,7 +36,7 @@ Outline and Expansion. For example:
 
 - Python 3.10+ (`uv` can even install Python itself if needed)
 - An Ollama server reachable on your network, e.g. `http://192.168.1.50:11434` (example — use your own address)
-- A model pulled on that server, e.g. `ollama pull qwen3:4b`
+- A model pulled on that server, e.g. `ollama pull qwen3.5:4b`
 
 ## What is UV, and why?
 
@@ -84,7 +84,7 @@ First run against your Ollama server:
 ```bash
 uv run summarize.py path/to/text.md \
     --host http://192.168.1.50:11434 \
-    --model qwen3:4b \
+    --model qwen3.5:4b \
     --goal "Extract the key statements and all decisions"
 ```
 
@@ -98,7 +98,7 @@ Progress messages go to `stderr`.
 | `input` | – | Input file (`.txt`/`.md`) |
 | `-o` / `--output` | `<input>_summary.md` | Output file |
 | `--host` | `http://localhost:11434` | Address of the Ollama server |
-| `--model` | `qwen3:4b` | Model name on the server (example — use any model you have) |
+| `--model` | `qwen3.5:4b` | Model name on the server (example — use any model you have) |
 | `--goal` | – | Goal/focus of the summary (optional) |
 | `--language` | `Deutsch` | Output language |
 | `--num-ctx` | `8192` | Context window per call |
@@ -141,10 +141,36 @@ uv run summarize.py book.txt \
 
 ## Tuning Tips for the Ollama Server
 
-- **More context costs RAM:** `--num-ctx 16384` usually works fine for 4B-class
-  models. Flash attention and a quantized KV cache cut KV memory roughly in
-  half — set on the server: `OLLAMA_FLASH_ATTENTION=1` and
-  `OLLAMA_KV_CACHE_TYPE=q8_0`.
+- **More context is cheap on Qwen3.5:** The 4B model uses a hybrid
+  architecture (Gated DeltaNet, only every 4th layer is full attention), so
+  the KV cache grows very slowly — measured with Ollama:
+
+  | Context | KV cache (f16) |
+  |---|---|
+  | 4k | ~128 MiB |
+  | 16k | ~512 MiB |
+  | 32k | ~1 GiB |
+
+  `--num-ctx 16384` with `--think` and `--num-predict 4096` therefore costs
+  well under 1 GiB of extra memory. With older full-attention models (e.g.
+  Qwen3) the same settings need several times more; there, flash attention
+  and a quantized KV cache help — set on the server:
+  `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0`.
+- **Recommended run for Qwen3.5-4B with thinking:**
+
+  ```bash
+  uv run summarize.py input.txt \
+      --host http://servername:11434 \
+      --model qwen3.5:4b \
+      --goal "..." \
+      -o zusammenfassung.md \
+      --think --num-predict 4096 --num-ctx 16384 --chunk-tokens 5000
+  ```
+
+  The larger context also allows bigger chunks (`--chunk-tokens 5000`), which
+  reduces the number of Map calls. Note that Ollama defaults to a 4k context
+  below 24 GiB of VRAM — this script always passes `num_ctx` explicitly, so
+  the setting applies.
 - **Don't set `--num-predict` too low**, otherwise expansion sections get cut
   off mid-sentence (the default of 2048 matches the word targets).
 - **Token estimation:** The script estimates tokens without a tokenizer using

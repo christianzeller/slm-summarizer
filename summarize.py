@@ -574,7 +574,7 @@ def parse_args() -> argparse.Namespace:
         "-o", "--output", type=Path, help="Ausgabedatei (Markdown), Standard: <input>_summary.md"
     )
     parser.add_argument("--host", default="http://localhost:11434", help="Ollama-Server des entfernten Hosts")
-    parser.add_argument("--model", default="qwen3:4b", help="Modellname auf dem Ollama-Server")
+    parser.add_argument("--model", default="qwen3.5:4b", help="Modellname auf dem Ollama-Server")
     parser.add_argument("--goal", default=None, help="Ziel/Fokus der Zusammenfassung, z. B. 'Fokus auf Risiken legen'")
     parser.add_argument("--language", default="Deutsch", help="Ausgabesprache")
     parser.add_argument("--num-ctx", type=int, default=8192, help="Kontextfenster je Aufruf")
