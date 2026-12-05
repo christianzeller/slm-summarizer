@@ -1,54 +1,55 @@
-# Qwen Summarizer — Lange Zusammenfassungen mit Outline + Expansion
+# SLM Summarizer — Long-Form Summaries with Outline + Expansion
 
-Erzeugt ausführliche Zusammenfassungen (mehrere tausend Wörter) aus langen Texten
-mit einem kleinen lokalen Modell (z. B. `qwen3:4b`), das nur ein begrenztes
-Kontextfenster hat.
+Produces detailed, long summaries (several thousand words) from long documents
+using a small local model served by [Ollama](https://ollama.com/) — for example
+`qwen3:4b`, but any chat model available on your Ollama server works
+(`llama3.2`, `gemma3`, `phi4-mini`, ...). The model is just an example; the
+pipeline is model-agnostic.
 
-## Warum Outline + Expansion?
+## Why Outline + Expansion?
 
-`num_ctx` begrenzt bei Ollama **Prompt + Ausgabe zusammen**. Eine
-Zusammenfassung, die länger als das Kontextfenster ist, kann das Modell also
-nicht "in einem Rutsch" erzeugen. Dieses Skript umgeht das, indem jede einzelne
-Modellantwort kurz bleibt:
+With Ollama, `num_ctx` limits **prompt + output combined**. A summary longer
+than the context window can therefore never be produced "in one shot". This
+script works around that by keeping every single model response short:
 
 ```
-Langer Text
+Long input text
    │
-   ├─ 1. Map:       Text wird in Chunks (~3000 Tokens, mit Überlappung) geteilt,
-   │                jeder Chunk wird detailliert zusammengefasst
+   ├─ 1. Map:       The text is split into chunks (~3000 tokens, with overlap);
+   │                each chunk gets a detailed partial summary
    │
-   ├─ 2. Reduce:    Teil-Zusammenfassungen werden hierarchisch verdichtet,
-   │                bis alles ins Kontextfenster passt (Fakten bleiben erhalten)
+   ├─ 2. Reduce:    Partial summaries are hierarchically condensed until
+   │                everything fits into the context window (facts are kept)
    │
-   ├─ 3. Outline:   Modell erstellt eine nummerierte Gliederung (6–12 Abschnitte)
+   ├─ 3. Outline:   The model creates a numbered outline (6–12 sections)
    │
-   └─ 4. Expansion: Je Gliederungspunkt EIN eigener Modellaufruf, der nur diesen
-                    Abschnitt ausformuliert (~300–1200 Wörter)
-                    → Ergebnisse werden zu einem Markdown-Dokument verbunden
+   └─ 4. Expansion: Each outline section gets its OWN model call that writes
+                    only that section (~300–1200 words)
+                    → all sections are joined into one Markdown document
 ```
 
-Das optionale **Ziel** (`--goal`) wird in jede Phase injiziert — Map, Reduce,
-Outline und Expansion berücksichtigen es. So kannst du z. B. sagen:
-`--goal "Fokus auf die finanziellen Risiken legen und alle genannten Zahlen nennen"`.
+The optional **goal** (`--goal`) is injected into every phase — Map, Reduce,
+Outline and Expansion. For example:
+`--goal "Focus on the financial risks and mention every number that appears"`.
 
-## Voraussetzungen
+## Requirements
 
-- Python 3.10+ (wird von `uv` bei Bedarf sogar automatisch installiert)
-- Ein Ollama-Server im Netzwerk, z. B. `http://192.168.1.50:11434` (Beispiel — eigene IP eintragen)
-- Das Modell muss auf dem Server vorhanden sein, z. B. `ollama pull qwen3:4b`
+- Python 3.10+ (`uv` can even install Python itself if needed)
+- An Ollama server reachable on your network, e.g. `http://192.168.1.50:11434` (example — use your own address)
+- A model pulled on that server, e.g. `ollama pull qwen3:4b`
 
-## Was ist UV und warum?
+## What is UV, and why?
 
-[uv](https://docs.astral.sh/uv/) ist ein schneller Python-Paket- und
-Projektmanager (Rust-basiert, Nachfolger-Ansatz zu pip/virtualenv/poetry).
-Es erledigt alles in einem Tool:
+[uv](https://docs.astral.sh/uv/) is a fast Python package and project manager
+(written in Rust; think "pip + virtualenv + poetry in one tool"). It handles
+everything needed here:
 
-- **Virtualenv-Verwaltung**: legt pro Projekt automatisch eine `.venv` an — kein manuelles `python -m venv` mehr
-- **Abhängigkeiten**: installiert Pakete aus `pyproject.toml` automatisch und erzeugt eine reproduzierbare `uv.lock`
-- **Python-Versionen**: kann fehlende Python-Versionen selbst herunterladen (`uv python install 3.12`)
-- **`uv run`**: führt Skripte im Projekt-Environment aus und installiert fehlende Abhängigkeiten **vorher automatisch** — es gibt keinen separaten "install"-Schritt mehr
+- **Virtualenv management**: automatically creates a per-project `.venv` — no more manual `python -m venv`
+- **Dependencies**: installs packages from `pyproject.toml` automatically and produces a reproducible `uv.lock`
+- **Python versions**: can download missing Python versions by itself (`uv python install 3.12`)
+- **`uv run`**: runs scripts inside the project environment and **automatically installs missing dependencies first** — there is no separate "install" step
 
-### UV installieren
+### Installing UV
 
 **Linux / macOS:**
 
@@ -62,91 +63,92 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-**Alternativ via pip/pipx (funktioniert überall):**
+**Alternative via pip/pipx (works everywhere):**
 
 ```bash
 pip install uv
 ```
 
-Danach eine neue Shell öffnen (oder `source $HOME/.local/bin/env`), damit `uv` im PATH liegt.
+Then open a new shell (or run `source $HOME/.local/bin/env`) so that `uv` is on your PATH.
 
-## Installation & Start
+## Installation & Usage
 
 ```bash
-cd qwen-summarizer
-uv sync            # erstellt .venv + installiert 'ollama' (nur beim ersten Mal nötig)
+git clone https://github.com/christianzeller/slm-summarizer
+cd slm-summarizer
+uv sync            # creates .venv + installs 'ollama' (only needed the first time)
 ```
 
-Erster Testlauf gegen den Ollama-Server:
+First run against your Ollama server:
 
 ```bash
-uv run summarize.py pfad/zum/text.md \
+uv run summarize.py path/to/text.md \
     --host http://192.168.1.50:11434 \
     --model qwen3:4b \
-    --goal "Kernaussagen und alle Entscheidungen herausarbeiten"
+    --goal "Extract the key statements and all decisions"
 ```
 
-Die Ausgabe landet standardmäßig neben der Eingabedatei als
-`text_zusammenfassung.md`. Statusmeldungen erscheinen auf `stderr`.
+The result is written next to the input file as `text_summary.md` by default.
+Progress messages go to `stderr`.
 
-## Alle Parameter
+## All Parameters
 
-| Parameter | Standard | Bedeutung |
+| Parameter | Default | Meaning |
 |---|---|---|
-| `input` | – | Eingabedatei (`.txt`/`.md`) |
-| `-o` / `--output` | `<input>_zusammenfassung.md` | Ausgabedatei |
-| `--host` | `http://localhost:11434` | Adresse des Ollama-Servers |
-| `--model` | `qwen3:4b` | Modellname auf dem Server |
-| `--goal` | – | Ziel/Fokus der Zusammenfassung (optional) |
-| `--language` | `Deutsch` | Ausgabesprache |
-| `--num-ctx` | `8192` | Kontextfenster je Aufruf |
-| `--num-predict` | `2048` | max. Ausgabe-Tokens je Aufruf |
-| `--chunk-tokens` | `3000` | Zielgröße eines Chunks in Tokens |
-| `--overlap-tokens` | `200` | Überlappung zwischen Chunks |
-| `--target-words` | `3000` | grobe Ziellänge des Endtextes in Wörtern |
-| `--chars-per-token` | `4` | Umrechnung Zeichen→Token (deutsche Texte: 3–4) |
-| `--timeout` | `600` | Timeout je Modellaufruf (Sekunden) |
+| `input` | – | Input file (`.txt`/`.md`) |
+| `-o` / `--output` | `<input>_summary.md` | Output file |
+| `--host` | `http://localhost:11434` | Address of the Ollama server |
+| `--model` | `qwen3:4b` | Model name on the server (example — use any model you have) |
+| `--goal` | – | Goal/focus of the summary (optional) |
+| `--language` | `Deutsch` | Output language |
+| `--num-ctx` | `8192` | Context window per call |
+| `--num-predict` | `2048` | Max. output tokens per call |
+| `--chunk-tokens` | `3000` | Target chunk size in tokens |
+| `--overlap-tokens` | `200` | Overlap between chunks |
+| `--target-words` | `3000` | Rough target length of the final summary in words |
+| `--chars-per-token` | `4` | Rough characters-per-token conversion |
+| `--timeout` | `600` | Timeout per model call (seconds) |
 
-### Beispiele
+### Examples
 
-Kurzfassung mit Fokus und größerem Kontextfenster (wenn der Server RAM hat):
+Focused short version with a larger context window (if the server has RAM):
 
 ```bash
-uv run summarize.py bericht.md \
+uv run summarize.py report.md \
     --host http://192.168.1.50:11434 \
     --num-ctx 16384 \
-    --goal "Nur die Risiken und offenen Fragen herausarbeiten" \
+    --goal "Only extract the risks and open questions" \
     --target-words 1500
 ```
 
-Sehr lange, detaillierte Zusammenfassung:
+Very long, detailed summary:
 
 ```bash
-uv run summarize.py buch.txt \
+uv run summarize.py book.txt \
     --host http://192.168.1.50:11434 \
     --target-words 6000 \
-    -o buch_detailliert.md
+    -o book_detailed.md
 ```
 
-## Tuning-Tipps für den Ollama-Server
+## Tuning Tips for the Ollama Server
 
-- **Mehr Kontext kostet RAM:** `--num-ctx 16384` geht bei Qwen3-4B meist gut.
-  Mit Flash Attention und quantisiertem KV-Cache halbiert sich der
-  KV-Speicherbedarf — auf dem Server setzen:
-  `OLLAMA_FLASH_ATTENTION=1` und `OLLAMA_KV_CACHE_TYPE=q8_0`.
-- **`--num-predict` nicht zu klein** wählen, sonst werden Expansions-Abschnitte
-  mitten im Satz abgeschnitten (Standard 2048 passt zu den Wortvorgaben).
-- **Token-Schätzung:** Das Skript rechnet ohne Tokenizer mit
-  `--chars-per-token` (Standard 4). Bei sehr textlastigen Inhalten mit vielen
-  Umlauten/Langwörtern eher `3` setzen — die Schätzung wirkt nur auf die
-  Chunk-Größen, nicht auf die harte Kontextgrenze von Ollama.
-- **Qwen3 Thinking-Modus:** Falls das Modell innerhalb spezieller Thinking-Tags
-  "denkt", werden diese Blöcke automatisch aus der Antwort entfernt.
+- **More context costs RAM:** `--num-ctx 16384` usually works fine for 4B-class
+  models. Flash attention and a quantized KV cache cut KV memory roughly in
+  half — set on the server: `OLLAMA_FLASH_ATTENTION=1` and
+  `OLLAMA_KV_CACHE_TYPE=q8_0`.
+- **Don't set `--num-predict` too low**, otherwise expansion sections get cut
+  off mid-sentence (the default of 2048 matches the word targets).
+- **Token estimation:** The script estimates tokens without a tokenizer using
+  `--chars-per-token` (default 4). For text with many umlauts/long words, `3`
+  is more realistic — the estimate only affects chunk sizes, not the hard
+  context limit enforced by Ollama.
+- **Thinking mode:** If your model emits its reasoning inside special thinking
+  tags (e.g. Qwen3 models), those blocks are automatically stripped from the
+  responses.
 
-## Fehlerbehandlung
+## Error Handling
 
-- Jeder Modellaufruf wird bis zu 3× wiederholt (z. B. bei Netzwerkproblemen oder
-  während das Modell gerade geladen wird).
-- Kann die Gliederung nicht geparst werden, bricht das Skript mit der rohen
-  Modellantwort ab — dann Formulierung des Gliederungsschritts anpassen oder
-  Modell prüfen.
+- Every model call is retried up to 3 times (e.g. for network issues or while
+  the model is still loading).
+- If the outline cannot be parsed, the script aborts and prints the raw model
+  response — then adjust the outline prompt wording or check the model.

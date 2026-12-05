@@ -271,7 +271,7 @@ wheels = [
 ]
 
 [[package]]
-name = "qwen-summarizer"
+name = "slm-summarizer"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
