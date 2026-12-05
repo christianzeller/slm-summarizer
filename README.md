@@ -208,6 +208,14 @@ uv run summarize.py book.txt \
   automatically stripped. Requires Ollama 0.9+; older servers are handled
   gracefully and the option is skipped.
 
+  *Automatic escalation:* If a call is cut off at the output limit
+  (`done_reason=length`), the script retries that call on its own — first
+  with `num_predict` doubled (capped by the remaining context headroom), and
+  if that still fails while the model was thinking, with thinking disabled
+  for that call. Every automatic measure is printed in yellow and counted in
+  the stats panel and the final summary line. Escalations only apply to the
+  affected call; your CLI parameters stay untouched.
+
 ## Error Handling
 
 - Every model call is retried up to 3 times (e.g. for network issues or while

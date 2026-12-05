@@ -148,6 +148,8 @@ class Harness:
     preview_content: str = ""
     preview_thinking: str = ""
     thinking_now: bool = False
+    auto_boosts: int = 0
+    auto_think_offs: int = 0
 
     def __post_init__(self) -> None:
         self.progress = Progress(
@@ -258,11 +260,17 @@ class Harness:
             self.output_tokens / self.output_seconds if self.output_seconds > 0 else 0.0
         )
         avg_ttft = self.ttft_sum / self.ttft_count if self.ttft_count else 0.0
+        automation = ""
+        if self.auto_boosts or self.auto_think_offs:
+            automation = (
+                f" · Automatik: {self.auto_boosts}x num_predict erhoeht, "
+                f"{self.auto_think_offs}x Thinking aus"
+            )
         return (
             f"Aufrufe: {self.calls} · Prefill {self.prompt_tokens:,} tok @ "
             f"{avg_prompt_tps:.1f} tok/s · Output {self.output_tokens:,} tok @ "
             f"{avg_output_tps:.1f} tok/s · Ø TTFT {avg_ttft:.2f}s · "
-            f"Gesamtzeit {elapsed:.0f}s"
+            f"Gesamtzeit {elapsed:.0f}s" + automation
         )
 
     def _refresh(self) -> None:
@@ -362,6 +370,14 @@ class Harness:
         )
 
 
+class BudgetCutOff(RuntimeError):
+    """done_reason=length: die Generierung wurde am Output-Limit abgeschnitten."""
+
+    def __init__(self, saw_thinking: bool):
+        super().__init__("Antwort bei num_predict abgeschnitten (done_reason=length)")
+        self.saw_thinking = saw_thinking
+
+
 @dataclass
 class LLM:
     client: Client
@@ -383,11 +399,51 @@ class LLM:
 
     def chat(self, prompt: str, label: str = "Modellaufruf") -> str:
         last_error: Exception | None = None
+        phase = self._phase_of(label)
+        effective_predict = self.num_predict
+        boost_tried = False
+        think_off_tried = False
         for attempt in range(1, self.max_retries + 1):
+            think_enabled = (
+                self._think_active is not None
+                and phase in self.think_phases
+                and not think_off_tried
+            )
             try:
-                result = self._stream_once(prompt, label)
+                result = self._stream_once(prompt, label, effective_predict, think_enabled)
                 self._apply_cooldown()
                 return result
+            except BudgetCutOff as exc:
+                last_error = exc
+                if not boost_tried:
+                    boost_tried = True
+                    headroom = (
+                        self.num_ctx
+                        - estimate_tokens(prompt, self.chars_per_token)
+                        - 512
+                    )
+                    target = min(self.num_predict * 2, headroom)
+                    if target > self.num_predict:
+                        effective_predict = target
+                        self.ui.auto_boosts += 1
+                        self.ui.console.print(
+                            "[yellow]Automatik: done_reason=length — erhoehe "
+                            f"num_predict {self.num_predict} -> {target} fuer diesen "
+                            f"Aufruf ({label}).[/yellow]"
+                        )
+                        continue
+                if exc.saw_thinking and not think_off_tried and self._think_active is not None:
+                    think_off_tried = True
+                    self.ui.auto_think_offs += 1
+                    self.ui.console.print(
+                        f"[yellow]Automatik: Thinking fuer diesen Aufruf deaktiviert "
+                        f"(Phase: {phase}), da das Output-Budget von der Denkphase "
+                        f"aufgebraucht wurde.[/yellow]"
+                    )
+                    continue
+                self.ui.console.print(
+                    f"[red]Versuch {attempt}/{self.max_retries} fehlgeschlagen: {last_error}[/red]"
+                )
             except Exception as exc:
                 if self._think_active is not None and "think" in str(exc).lower():
                     self._think_active = None
@@ -397,13 +453,16 @@ class LLM:
                     )
                     continue
                 last_error = exc
-            self.ui.console.print(
-                f"[red]Versuch {attempt}/{self.max_retries} fehlgeschlagen: {last_error}[/red]"
-            )
+                self.ui.console.print(
+                    f"[red]Versuch {attempt}/{self.max_retries} fehlgeschlagen: {last_error}[/red]"
+                )
             if attempt < self.max_retries:
                 time.sleep(2 * attempt)
         raise RuntimeError(
-            f"Modellaufruf nach {self.max_retries} Versuchen fehlgeschlagen: {last_error}"
+            f"Modellaufruf nach {self.max_retries} Versuchen fehlgeschlagen: {last_error} "
+            f"(Automatik probiert: num_predict-Erhoehung={boost_tried}, "
+            f"Thinking-aus={think_off_tried}). Dauerhafte Abhilfe: --num-predict "
+            f"oder --num-ctx erhoehen bzw. Phase aus --think-phases nehmen."
         )
 
     def _apply_cooldown(self) -> None:
@@ -427,18 +486,18 @@ class LLM:
             return SYSTEM_PROMPT + THINK_HINT
         return SYSTEM_PROMPT
 
-    def _stream_once(self, prompt: str, label: str) -> str:
+    def _stream_once(
+        self, prompt: str, label: str, num_predict: int, think_enabled: bool
+    ) -> str:
         self.ui.begin_call(label)
         start = time.monotonic()
-        phase = self._phase_of(label)
-        think_enabled = self._think_active is not None and phase in self.think_phases
         kwargs: dict = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": self._system_prompt(think_enabled)},
                 {"role": "user", "content": prompt},
             ],
-            "options": {"num_ctx": self.num_ctx, "num_predict": self.num_predict},
+            "options": {"num_ctx": self.num_ctx, "num_predict": num_predict},
             "stream": True,
         }
         if self._think_active is not None:
@@ -484,16 +543,7 @@ class LLM:
         text = strip_think("".join(parts))
         if not text:
             if done_reason == "length":
-                hint = (
-                    " Die Denkphase hat das Output-Budget aufgebraucht - "
-                    "erhoehe --num-predict oder nimm die Phase aus --think-phases."
-                    if saw_thinking
-                    else ""
-                )
-                raise RuntimeError(
-                    f"Antwort bei num_predict abgeschnitten (done_reason=length), "
-                    f"bevor Inhalt entstand.{hint}"
-                )
+                raise BudgetCutOff(saw_thinking)
             raise RuntimeError(
                 "leere Antwort vom Modell"
                 + (" (nur Denkphase empfangen, kein Antwortinhalt)" if saw_thinking else "")
