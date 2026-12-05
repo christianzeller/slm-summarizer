@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zusammenfassung langer Texte via Ollama mit Outline + Expansion.
+"""Langtext-Zusammenfassung via Ollama mit Outline + Expansion.
 
 Pipeline:
   1. Chunken des Eingabetexts (mit Überlappung)
@@ -15,8 +15,22 @@ import argparse
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from rich import box
+from rich.console import Console, Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+)
+from rich.table import Table
 
 try:
     from ollama import Client
@@ -25,6 +39,13 @@ except ImportError:
 
 THINK_RE = re.compile(r"<think[^>]*>.*?</think\s*>", re.DOTALL | re.IGNORECASE)
 OUTLINE_LINE_RE = re.compile(r"^\s*(\d+)\s*[.)]\s*(.+?)\s*$", re.MULTILINE)
+USAGE_KEYS = (
+    "prompt_eval_count",
+    "prompt_eval_duration",
+    "eval_count",
+    "eval_duration",
+    "load_duration",
+)
 
 SYSTEM_PROMPT = (
     "You are a precise, fact-faithful assistant for processing long documents. "
@@ -88,39 +109,260 @@ def goal_block(goal: str | None) -> str:
     return f"\nIMPORTANT — goal of the user, take into account for this task: {goal}\n"
 
 
+def _get(obj, key, default=None):
+    try:
+        value = obj[key]
+        return default if value is None else value
+    except Exception:
+        return getattr(obj, key, default)
+
+
+@dataclass
+class Harness:
+    """Live-CLI mit Fortschrittsbalken und Modellstatistiken (TTFT, tok/s)."""
+
+    console: Console = field(default_factory=lambda: Console(stderr=True))
+    started: float = field(default_factory=time.monotonic)
+    calls: int = 0
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    prompt_seconds: float = 0.0
+    output_seconds: float = 0.0
+    ttft_sum: float = 0.0
+    ttft_count: int = 0
+    last_label: str = "-"
+    last_prompt_tokens: int = 0
+    last_output_tokens: int = 0
+    last_prompt_tps: float = 0.0
+    last_output_tps: float = 0.0
+    last_ttft: float = 0.0
+    current_label: str = "-"
+    current_tokens: int = 0
+
+    def __post_init__(self) -> None:
+        self.progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[bold]{task.description}"),
+            BarColumn(bar_width=None),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=self.console,
+        )
+        self.task_id = self.progress.add_task("Vorbereitung", total=0)
+        self.live: Live | None = None
+
+    def __enter__(self) -> "Harness":
+        self.live = Live(
+            Group(self.progress, self._stats_panel()),
+            console=self.console,
+            refresh_per_second=6,
+        )
+        self.live.start()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        if self.live is not None:
+            self.live.stop()
+            self.live = None
+
+    def add_steps(self, count: int, description: str | None = None) -> None:
+        task = self.progress.tasks[self.task_id]
+        self.progress.update(
+            self.task_id,
+            total=task.total + count,
+            description=description or task.description,
+        )
+
+    def finish_step(self, description: str | None = None) -> None:
+        kwargs: dict = {"advance": 1}
+        if description:
+            kwargs["description"] = description
+        self.progress.update(self.task_id, **kwargs)
+
+    def begin_call(self, label: str) -> None:
+        self.current_label = label
+        self.current_tokens = 0
+        self._refresh()
+
+    def token(self) -> None:
+        self.current_tokens += 1
+        if self.current_tokens % 25 == 0:
+            self._refresh()
+
+    def end_call(
+        self,
+        usage: dict,
+        elapsed_s: float,
+        ttft_s: float | None,
+        prompt_hint: int,
+        label: str,
+    ) -> None:
+        self.calls += 1
+        self.last_label = label
+        self.last_output_tokens = int(usage.get("eval_count") or self.current_tokens)
+        eval_s = (usage.get("eval_duration") or 0) / 1e9
+        output_s = eval_s if eval_s > 0 else max(elapsed_s - (ttft_s or 0.0), 1e-9)
+        self.last_output_tps = self.last_output_tokens / max(output_s, 1e-9)
+        self.last_prompt_tokens = int(usage.get("prompt_eval_count") or prompt_hint)
+        prompt_s = (usage.get("prompt_eval_duration") or 0) / 1e9
+        self.last_prompt_tps = (
+            self.last_prompt_tokens / prompt_s if prompt_s > 0 else 0.0
+        )
+        if ttft_s is not None:
+            self.last_ttft = ttft_s
+            self.ttft_sum += ttft_s
+            self.ttft_count += 1
+        self.prompt_tokens += self.last_prompt_tokens
+        self.output_tokens += self.last_output_tokens
+        self.prompt_seconds += prompt_s if prompt_s > 0 else 0.0
+        self.output_seconds += output_s
+        self.finish_step()
+        self._refresh()
+
+    def summary_line(self) -> str:
+        elapsed = time.monotonic() - self.started
+        avg_prompt_tps = (
+            self.prompt_tokens / self.prompt_seconds if self.prompt_seconds > 0 else 0.0
+        )
+        avg_output_tps = (
+            self.output_tokens / self.output_seconds if self.output_seconds > 0 else 0.0
+        )
+        avg_ttft = self.ttft_sum / self.ttft_count if self.ttft_count else 0.0
+        return (
+            f"Aufrufe: {self.calls} · Prefill {self.prompt_tokens:,} tok @ "
+            f"{avg_prompt_tps:.1f} tok/s · Output {self.output_tokens:,} tok @ "
+            f"{avg_output_tps:.1f} tok/s · Ø TTFT {avg_ttft:.2f}s · "
+            f"Gesamtzeit {elapsed:.0f}s"
+        )
+
+    def _refresh(self) -> None:
+        if self.live is not None:
+            self.live.update(Group(self.progress, self._stats_panel()))
+
+    def _stats_panel(self) -> Panel:
+        elapsed = time.monotonic() - self.started
+        avg_prompt_tps = (
+            self.prompt_tokens / self.prompt_seconds if self.prompt_seconds > 0 else 0.0
+        )
+        avg_output_tps = (
+            self.output_tokens / self.output_seconds if self.output_seconds > 0 else 0.0
+        )
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column(justify="right", style="bold cyan")
+        grid.add_column()
+        grid.add_row("Aufrufe", f"{self.calls}")
+        grid.add_row("Gesamtzeit", f"{elapsed:.0f}s")
+        grid.add_row(
+            "TTFT (letzter)",
+            f"[yellow]{self.last_ttft:.2f}s[/yellow]",
+        )
+        grid.add_row(
+            "Prefill gesamt",
+            f"[cyan]{self.prompt_tokens:,} tok[/cyan] @ [cyan]{avg_prompt_tps:.1f} tok/s[/cyan]",
+        )
+        grid.add_row(
+            "Output gesamt",
+            f"[green]{self.output_tokens:,} tok[/green] @ [green]{avg_output_tps:.1f} tok/s[/green]",
+        )
+        grid.add_row(
+            "Letzter Aufruf",
+            f"{self.last_label} — in {self.last_prompt_tokens:,} tok @ "
+            f"{self.last_prompt_tps:.1f} tok/s, out {self.last_output_tokens:,} tok @ "
+            f"{self.last_output_tps:.1f} tok/s, TTFT {self.last_ttft:.2f}s",
+        )
+        grid.add_row("Aktuell", f"{self.current_label} — {self.current_tokens} tok")
+        return Panel(
+            grid,
+            title="[bold]SLM Summarizer[/bold]",
+            border_style="blue",
+            box=box.ROUNDED,
+        )
+
+
 @dataclass
 class LLM:
     client: Client
     model: str
     num_ctx: int
     num_predict: int
+    ui: Harness
+    chars_per_token: int = 4
     max_retries: int = 3
+    think: bool = False
 
-    def chat(self, prompt: str) -> str:
+    def __post_init__(self) -> None:
+        self._think_active: bool | None = self.think
+
+    def chat(self, prompt: str, label: str = "Modellaufruf") -> str:
         last_error: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
-                response = self.client.chat(
-                    model=self.model,
-                    messages=[
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": prompt},
-                    ],
-                    options={"num_ctx": self.num_ctx, "num_predict": self.num_predict},
-                )
-                content = strip_think(response["message"]["content"] or "")
-                if content:
-                    return content
-                last_error = RuntimeError("leere Antwort vom Modell")
+                return self._stream_once(prompt, label)
             except Exception as exc:
+                if self._think_active is not None and "think" in str(exc).lower():
+                    self._think_active = None
+                    self.ui.console.print(
+                        "[yellow]Server akzeptiert die 'think'-Option nicht — "
+                        "wiederhole ohne sie.[/yellow]"
+                    )
+                    continue
                 last_error = exc
-            print(
-                f"  Versuch {attempt}/{self.max_retries} fehlgeschlagen: {last_error}",
-                file=sys.stderr,
+            self.ui.console.print(
+                f"[red]Versuch {attempt}/{self.max_retries} fehlgeschlagen: {last_error}[/red]"
             )
             if attempt < self.max_retries:
                 time.sleep(2 * attempt)
-        raise RuntimeError(f"Modellaufruf nach {self.max_retries} Versuchen fehlgeschlagen: {last_error}")
+        raise RuntimeError(
+            f"Modellaufruf nach {self.max_retries} Versuchen fehlgeschlagen: {last_error}"
+        )
+
+    def _stream_once(self, prompt: str, label: str) -> str:
+        self.ui.begin_call(label)
+        start = time.monotonic()
+        kwargs: dict = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            "options": {"num_ctx": self.num_ctx, "num_predict": self.num_predict},
+            "stream": True,
+        }
+        if self._think_active is not None:
+            kwargs["think"] = self._think_active
+
+        ttft: float | None = None
+        parts: list[str] = []
+        usage: dict = {}
+        try:
+            try:
+                stream = self.client.chat(**kwargs)
+            except TypeError:
+                kwargs.pop("think", None)
+                stream = self.client.chat(**kwargs)
+            for chunk in stream:
+                message = _get(chunk, "message", {})
+                content = _get(message, "content", "") or ""
+                if content:
+                    if ttft is None:
+                        ttft = time.monotonic() - start
+                    parts.append(content)
+                    self.ui.token()
+                if _get(chunk, "done", False):
+                    usage = {key: _get(chunk, key) for key in USAGE_KEYS}
+        finally:
+            elapsed = time.monotonic() - start
+            self.ui.end_call(
+                usage,
+                elapsed,
+                ttft,
+                estimate_tokens(prompt, self.chars_per_token),
+                label,
+            )
+        text = strip_think("".join(parts))
+        if not text:
+            raise RuntimeError("leere Antwort vom Modell")
+        return text
 
 
 def chunk_text(text: str, max_chars: int, overlap_chars: int) -> list[str]:
@@ -169,20 +411,18 @@ def parse_outline(text: str) -> list[tuple[str, str]]:
     return sections
 
 
-def summarize_chunks(llm: LLM, chunks: list[str], goal: str, language: str, chars_per_token: int) -> list[str]:
+def summarize_chunks(
+    llm: LLM, chunks: list[str], goal: str, language: str, chars_per_token: int
+) -> list[str]:
     summaries: list[str] = []
     total = len(chunks)
     for index, chunk in enumerate(chunks, 1):
-        print(
-            f"  Chunk {index}/{total} ({estimate_tokens(chunk, chars_per_token)} Tokens geschätzt) ...",
-            file=sys.stderr,
-        )
         prompt = MAP_PROMPT.format(
             language=language,
             goal_block=goal_block(goal),
             chunk=chunk,
         )
-        summaries.append(llm.chat(prompt))
+        summaries.append(llm.chat(prompt, label=f"Map {index}/{total}"))
     return summaries
 
 
@@ -211,10 +451,7 @@ def fit_summaries(
         if batch:
             batches.append(batch)
 
-        print(
-            f"  Reduce-Stufe {round_number}: {len(texts)} -> {len(batches)} Einheiten ...",
-            file=sys.stderr,
-        )
+        llm.ui.add_steps(len(batches), f"Reduce: Stufe {round_number}")
         merged: list[str] = []
         for index, group in enumerate(batches, 1):
             prompt = REDUCE_PROMPT.format(
@@ -222,7 +459,7 @@ def fit_summaries(
                 goal_block=goal_block(goal),
                 summaries="\n\n".join(f"[{i}] {t}" for i, t in enumerate(group, 1)),
             )
-            merged.append(llm.chat(prompt))
+            merged.append(llm.chat(prompt, label=f"Reduce {round_number} · {index}/{len(batches)}"))
         if len(merged) >= len(texts):
             break
         texts = merged
@@ -230,13 +467,15 @@ def fit_summaries(
     return texts
 
 
-def build_outline(llm: LLM, summaries: list[str], goal: str, language: str) -> list[tuple[str, str]]:
+def build_outline(
+    llm: LLM, summaries: list[str], goal: str, language: str
+) -> list[tuple[str, str]]:
     prompt = OUTLINE_PROMPT.format(
         language=language,
         goal_block=goal_block(goal),
         summaries="\n\n".join(summaries),
     )
-    outline_text = llm.chat(prompt)
+    outline_text = llm.chat(prompt, label="Outline")
     sections = parse_outline(outline_text)
     if len(sections) < 2:
         raise RuntimeError(
@@ -259,7 +498,6 @@ def expand_sections(
     parts: list[str] = []
     total = len(sections)
     for index, (title, description) in enumerate(sections, 1):
-        print(f"  Abschnitt {index}/{total}: {title} ...", file=sys.stderr)
         prompt = EXPAND_PROMPT.format(
             title=title,
             description=description,
@@ -270,7 +508,7 @@ def expand_sections(
             max_words=words_per_section + 200,
             goal_block=goal_block(goal),
         )
-        parts.append(llm.chat(prompt))
+        parts.append(llm.chat(prompt, label=f"Expansion {index}/{total}: {title}"))
     return parts
 
 
@@ -280,7 +518,9 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("input", type=Path, help="Eingabedatei mit dem Langtext (txt/md)")
-    parser.add_argument("-o", "--output", type=Path, help="Ausgabedatei (Markdown), Standard: <input>_zusammenfassung.md")
+    parser.add_argument(
+        "-o", "--output", type=Path, help="Ausgabedatei (Markdown), Standard: <input>_summary.md"
+    )
     parser.add_argument("--host", default="http://localhost:11434", help="Ollama-Server des entfernten Hosts")
     parser.add_argument("--model", default="qwen3:4b", help="Modellname auf dem Ollama-Server")
     parser.add_argument("--goal", default=None, help="Ziel/Fokus der Zusammenfassung, z. B. 'Fokus auf Risiken legen'")
@@ -292,49 +532,65 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-words", type=int, default=3000, help="Grobe Ziellänge der Endzusammenfassung in Wörtern")
     parser.add_argument("--chars-per-token", type=int, default=4, help="Grobe Umrechnung Zeichen pro Token")
     parser.add_argument("--timeout", type=int, default=600, help="Timeout je Modellaufruf in Sekunden")
+    parser.add_argument(
+        "--think",
+        action="store_true",
+        help="Thinking-Modus des Modells aktivieren (Standard: aus)",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     text = args.input.read_text(encoding="utf-8")
-    input_tokens = estimate_tokens(text, args.chars_per_token)
-    print(f"Eingabe: {args.input} ({len(text)} Zeichen, ~{input_tokens} Tokens)", file=sys.stderr)
+    output = args.output or args.input.with_name(f"{args.input.stem}_summary.md")
 
-    output = args.output or args.input.with_name(f"{args.input.stem}_zusammenfassung.md")
+    with Harness() as ui:
+        ui.console.print(
+            f"[bold]SLM Summarizer[/bold] — {args.input} "
+            f"({len(text):,} Zeichen, ~{estimate_tokens(text, args.chars_per_token):,} Tokens) "
+            f"→ {output}",
+        )
+        llm = LLM(
+            client=Client(host=args.host, timeout=args.timeout),
+            model=args.model,
+            num_ctx=args.num_ctx,
+            num_predict=args.num_predict,
+            ui=ui,
+            chars_per_token=args.chars_per_token,
+            think=args.think,
+        )
 
-    llm = LLM(
-        client=Client(host=args.host, timeout=args.timeout),
-        model=args.model,
-        num_ctx=args.num_ctx,
-        num_predict=args.num_predict,
-    )
+        ui.console.print("[bold blue]Schritt 1/4:[/bold blue] Chunks zusammenfassen (Map)")
+        max_chunk_chars = args.chunk_tokens * args.chars_per_token
+        chunks = chunk_text(text, max_chunk_chars, args.overlap_tokens * args.chars_per_token)
+        ui.add_steps(len(chunks), "Map: Chunk-Zusammenfassungen")
+        summaries = summarize_chunks(llm, chunks, args.goal, args.language, args.chars_per_token)
 
-    print("Schritt 1/4: Chunks zusammenfassen (Map) ...", file=sys.stderr)
-    max_chunk_chars = args.chunk_tokens * args.chars_per_token
-    chunks = chunk_text(text, max_chunk_chars, args.overlap_tokens * args.chars_per_token)
-    summaries = summarize_chunks(llm, chunks, args.goal, args.language, args.chars_per_token)
+        ui.console.print("[bold blue]Schritt 2/4:[/bold blue] Zusammenfassungen verdichten (Reduce)")
+        summary_budget = int(args.num_ctx * 0.3)
+        summaries = fit_summaries(
+            llm, summaries, args.goal, args.language, summary_budget, args.chars_per_token
+        )
 
-    summary_budget = int(args.num_ctx * 0.3)
-    summaries = fit_summaries(llm, summaries, args.goal, args.language, summary_budget, args.chars_per_token)
-    print(
-        f"  {len(summaries)} verdichtete Zusammenfassungen, ~{estimate_tokens(chr(10).join(summaries), args.chars_per_token)} Tokens",
-        file=sys.stderr,
-    )
+        ui.console.print("[bold blue]Schritt 3/4:[/bold blue] Gliederung erstellen (Outline)")
+        ui.add_steps(1, "Outline: Gliederung")
+        sections = build_outline(llm, summaries, args.goal, args.language)
+        outline_lines = "\n".join(
+            f"{i}. {title} — {description}" for i, (title, description) in enumerate(sections, 1)
+        )
 
-    print("Schritt 2/4: Gliederung erstellen (Outline) ...", file=sys.stderr)
-    sections = build_outline(llm, summaries, args.goal, args.language)
-    outline_lines = "\n".join(f"{i}. {title} — {description}" for i, (title, description) in enumerate(sections, 1))
+        ui.console.print("[bold blue]Schritt 4/4:[/bold blue] Abschnitte ausformulieren (Expansion)")
+        ui.add_steps(len(sections), "Expansion: Abschnitte")
+        parts = expand_sections(
+            llm, sections, summaries, outline_lines, args.goal, args.language, args.target_words
+        )
 
-    print("Schritt 3/4: Abschnitte ausformulieren (Expansion) ...", file=sys.stderr)
-    parts = expand_sections(
-        llm, sections, summaries, outline_lines, args.goal, args.language, args.target_words
-    )
+        document = f"# Zusammenfassung: {args.input.stem}\n\n" + "\n\n".join(parts) + "\n"
+        output.write_text(document, encoding="utf-8")
 
-    print("Schritt 4/4: Ergebnis schreiben ...", file=sys.stderr)
-    document = f"# Zusammenfassung: {args.input.stem}\n\n" + "\n\n".join(parts) + "\n"
-    output.write_text(document, encoding="utf-8")
-    print(f"Fertig: {output} ({len(document.split())} Wörter)", file=sys.stderr)
+    ui.console.print(f"[bold green]Fertig:[/bold green] {output} ({len(document.split()):,} Wörter)")
+    ui.console.print(f"[dim]{ui.summary_line()}[/dim]")
 
 
 if __name__ == "__main__":

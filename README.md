@@ -108,6 +108,11 @@ Progress messages go to `stderr`.
 | `--target-words` | `3000` | Rough target length of the final summary in words |
 | `--chars-per-token` | `4` | Rough characters-per-token conversion |
 | `--timeout` | `600` | Timeout per model call (seconds) |
+| `--think` | off | Enable the model's thinking mode (Qwen3 etc.) |
+
+While running, a live harness shows overall progress, the current call, and
+model statistics: TTFT, prefill and output tokens, and tok/s rates (per call
+and cumulative).
 
 ### Examples
 
@@ -142,9 +147,11 @@ uv run summarize.py book.txt \
   `--chars-per-token` (default 4). For text with many umlauts/long words, `3`
   is more realistic — the estimate only affects chunk sizes, not the hard
   context limit enforced by Ollama.
-- **Thinking mode:** If your model emits its reasoning inside special thinking
-  tags (e.g. Qwen3 models), those blocks are automatically stripped from the
-  responses.
+- **Thinking mode:** Disabled by default — for summarization it mainly costs
+  time without improving quality. Enable it with `--think` (requires Ollama
+  0.9+; older servers are handled gracefully and the option is skipped). If a
+  model still emits reasoning inside thinking tags, those blocks are
+  automatically stripped from the responses.
 
 ## Error Handling
 
