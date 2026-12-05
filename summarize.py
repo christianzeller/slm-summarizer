@@ -445,7 +445,8 @@ class LLM:
                     f"[red]Versuch {attempt}/{self.max_retries} fehlgeschlagen: {last_error}[/red]"
                 )
             except Exception as exc:
-                if self._think_active is not None and "think" in str(exc).lower():
+                message = str(exc).lower()
+                if self._think_active is not None and "think" in message:
                     self._think_active = None
                     self.ui.console.print(
                         "[yellow]Server akzeptiert die 'think'-Option nicht — "
@@ -456,6 +457,17 @@ class LLM:
                 self.ui.console.print(
                     f"[red]Versuch {attempt}/{self.max_retries} fehlgeschlagen: {last_error}[/red]"
                 )
+                if "runner has unexpectedly stopped" in message:
+                    self.ui.console.print(
+                        "[yellow]Der Ollama-Runner ist abgestuerzt (Ressourcenlimit oder "
+                        "interner Fehler). Moegliche Abhilfe: andere Modelle entladen "
+                        "(ollama stop), --num-ctx reduzieren, Server-Logs pruefen bzw. "
+                        "Ollama aktualisieren. Laengerer Backoff vor dem naechsten "
+                        "Versuch, damit der Runner das Modell neu laden kann.[/yellow]"
+                    )
+                    if attempt < self.max_retries:
+                        time.sleep(10 * attempt)
+                    continue
             if attempt < self.max_retries:
                 time.sleep(2 * attempt)
         raise RuntimeError(
