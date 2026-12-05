@@ -84,6 +84,10 @@ Write in {language}.
 {summaries}
 """
 
+THINK_HINT = (
+    " Think briefly - at most a few sentences - before answering."
+)
+
 EXPAND_PROMPT = """Based on the CONTENT, write the section "{title}" of a detailed summary of a document.
 Description of this section: {description}
 Complete outline (for orientation only — write ONLY the section "{title}"):
@@ -330,6 +334,7 @@ class LLM:
     chars_per_token: int = 4
     max_retries: int = 3
     think: bool = False
+    think_phases: frozenset[str] = frozenset({"outline", "expansion"})
     cooldown_s: float = 1.0
     cooldown_calls: int = 10
     cooldown_long_s: float = 8.0
@@ -376,20 +381,30 @@ class LLM:
         self.ui.console.print(f"[dim]Server-{kind} ({self._call_count} Aufrufe): {pause:.1f}s …[/dim]")
         time.sleep(pause)
 
+    def _phase_of(self, label: str) -> str:
+        return label.split()[0].lower() if label else ""
+
+    def _system_prompt(self, think_enabled: bool) -> str:
+        if think_enabled:
+            return SYSTEM_PROMPT + THINK_HINT
+        return SYSTEM_PROMPT
+
     def _stream_once(self, prompt: str, label: str) -> str:
         self.ui.begin_call(label)
         start = time.monotonic()
+        phase = self._phase_of(label)
+        think_enabled = self._think_active is not None and phase in self.think_phases
         kwargs: dict = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": self._system_prompt(think_enabled)},
                 {"role": "user", "content": prompt},
             ],
             "options": {"num_ctx": self.num_ctx, "num_predict": self.num_predict},
             "stream": True,
         }
         if self._think_active is not None:
-            kwargs["think"] = self._think_active
+            kwargs["think"] = think_enabled
 
         ttft: float | None = None
         parts: list[str] = []
@@ -598,6 +613,11 @@ def parse_args() -> argparse.Namespace:
         help="Thinking-Modus des Modells aktivieren (Standard: aus)",
     )
     parser.add_argument(
+        "--think-phases",
+        default="outline,expansion",
+        help="Phasen mit Thinking, wenn --think gesetzt ist (map,reduce,outline,expansion,all)",
+    )
+    parser.add_argument(
         "--cooldown",
         type=float,
         default=1.0,
@@ -620,6 +640,22 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    valid_phases = {"map", "reduce", "outline", "expansion"}
+    if args.think_phases.strip().lower() == "all":
+        think_phases = frozenset(valid_phases)
+    else:
+        think_phases = frozenset(
+            phase.strip().lower() for phase in args.think_phases.split(",") if phase.strip()
+        )
+        unknown = think_phases - valid_phases
+        if unknown:
+            sys.exit(
+                f"Unbekannte Phase(n) in --think-phases: {', '.join(sorted(unknown))}. "
+                f"Erlaubt: {', '.join(sorted(valid_phases))} oder 'all'"
+            )
+        if not think_phases:
+            think_phases = frozenset()
+
     text = args.input.read_text(encoding="utf-8")
     output = args.output or args.input.with_name(f"{args.input.stem}_summary.md")
 
@@ -637,6 +673,7 @@ def main() -> None:
             ui=ui,
             chars_per_token=args.chars_per_token,
             think=args.think,
+            think_phases=think_phases,
             cooldown_s=args.cooldown,
             cooldown_calls=args.cooldown_calls,
             cooldown_long_s=args.cooldown_long,

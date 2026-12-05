@@ -109,6 +109,7 @@ Progress messages go to `stderr`.
 | `--chars-per-token` | `4` | Rough characters-per-token conversion |
 | `--timeout` | `600` | Timeout per model call (seconds) |
 | `--think` | off | Enable the model's thinking mode (Qwen3 etc.) |
+| `--think-phases` | `outline,expansion` | Phases that think when `--think` is set (`map`,`reduce`,`outline`,`expansion` or `all`) |
 | `--cooldown` | `1.0` | Pause after each model call in seconds (0 = off) |
 | `--cooldown-calls` | `10` | Insert a longer pause every N calls (0 = never) |
 | `--cooldown-long` | `8.0` | Length of that longer pause in seconds |
@@ -183,11 +184,25 @@ uv run summarize.py book.txt \
   `--cooldown 0`. As a stronger server-side measure, Ollama's `keep_alive`
   option (e.g. unloading the model between calls) trades reload time for
   freed VRAM.
-- **Thinking mode:** Disabled by default — for summarization it mainly costs
-  time without improving quality. Enable it with `--think` (requires Ollama
-  0.9+; older servers are handled gracefully and the option is skipped). If a
-  model still emits reasoning inside thinking tags, those blocks are
-  automatically stripped from the responses.
+- **Thinking mode — how to parameterize:**
+
+  *With thinking* (recommended for complex `--goal` analysis tasks):
+  `--think` activates thinking only for the `outline` and `expansion` phases
+  by default — mechanical phases (Map/Reduce) skip it, and the system prompt
+  automatically asks for a brief thinking phase so the answer does not get
+  crowded out. Always combine with more output budget, because thinking
+  tokens share the context window and the output cap:
+  `--think --num-predict 4096 --num-ctx 16384`.
+  Other phase selections: `--think-phases all`, `--think-phases outline` or
+  `--think-phases map,reduce`.
+
+  *Without thinking* (recommended for plain summaries): simply omit `--think`.
+  The script then sends `think: false` explicitly on every call, so the model
+  answers directly.
+
+  In both cases, any reasoning the model still emits inside thinking tags is
+  automatically stripped. Requires Ollama 0.9+; older servers are handled
+  gracefully and the option is skipped.
 
 ## Error Handling
 
