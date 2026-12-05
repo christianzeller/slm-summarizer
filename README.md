@@ -103,6 +103,7 @@ Progress messages go to `stderr`.
 | `--language` | `Deutsch` | Output language |
 | `--num-ctx` | `8192` | Context window per call |
 | `--num-predict` | `2048` | Max. output tokens per call |
+| `--max-num-predict` | `0` | Hard ceiling for the `num_predict` auto-escalation (0 = context headroom only) |
 | `--chunk-tokens` | `3000` | Target chunk size in tokens |
 | `--overlap-tokens` | `200` | Overlap between chunks |
 | `--target-words` | `3000` | Rough target length of the final summary in words |
@@ -215,6 +216,13 @@ uv run summarize.py book.txt \
   for that call. Every automatic measure is printed in yellow and counted in
   the stats panel and the final summary line. Escalations only apply to the
   affected call; your CLI parameters stay untouched.
+
+  On small devices (e.g. a Jetson with unified memory) a very large boosted
+  `num_predict` can exhaust memory and crash the model runner. Set
+  `--max-num-predict 6144` (or lower) to cap the escalation at a value your
+  hardware can handle — if the cap is reached and the call still fails, the
+  script falls through to the think-off step and then fails with a clear
+  error instead of taking the server down.
 
 ## Error Handling
 

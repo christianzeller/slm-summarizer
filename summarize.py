@@ -418,6 +418,7 @@ class LLM:
     max_retries: int = 3
     think: bool = False
     think_phases: frozenset[str] = frozenset({"outline", "expansion"})
+    max_num_predict: int = 0
     cooldown_s: float = 1.0
     cooldown_calls: int = 10
     cooldown_long_s: float = 8.0
@@ -452,6 +453,8 @@ class LLM:
                         - 512
                     )
                     target = min(self.num_predict * 2, headroom)
+                    if self.max_num_predict > 0:
+                        target = min(target, self.max_num_predict)
                     if target > self.num_predict:
                         effective_predict = target
                         self.ui.auto_boosts += 1
@@ -770,6 +773,12 @@ def parse_args() -> argparse.Namespace:
         help="Phasen mit Thinking, wenn --think gesetzt ist (map,reduce,outline,expansion,all)",
     )
     parser.add_argument(
+        "--max-num-predict",
+        type=int,
+        default=0,
+        help="Harte Obergrenze fuer die num_predict-Automatik (0 = nur Kontext-Headroom)",
+    )
+    parser.add_argument(
         "--cooldown",
         type=float,
         default=1.0,
@@ -826,6 +835,7 @@ def main() -> None:
             chars_per_token=args.chars_per_token,
             think=args.think,
             think_phases=think_phases,
+            max_num_predict=args.max_num_predict,
             cooldown_s=args.cooldown,
             cooldown_calls=args.cooldown_calls,
             cooldown_long_s=args.cooldown_long,
