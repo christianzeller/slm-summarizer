@@ -1011,6 +1011,7 @@ def main() -> None:
     output = args.output or args.input.with_name(f"{args.input.stem}_summary.md")
 
     with Harness() as ui:
+        ui.console.clear()
         ui.console.print(
             f"[bold]SLM Summarizer[/bold] — {args.input} "
             f"({len(text):,} Zeichen, ~{estimate_tokens(text, args.chars_per_token):,} Tokens) "
