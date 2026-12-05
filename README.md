@@ -209,20 +209,41 @@ uv run summarize.py book.txt \
   automatically stripped. Requires Ollama 0.9+; older servers are handled
   gracefully and the option is skipped.
 
-  *Automatic escalation:* If a call is cut off at the output limit
-  (`done_reason=length`), the script retries that call on its own — first
-  with `num_predict` doubled (capped by the remaining context headroom), and
-  if that still fails while the model was thinking, with thinking disabled
-  for that call. Every automatic measure is printed in yellow and counted in
-  the stats panel and the final summary line. Escalations only apply to the
-  affected call; your CLI parameters stay untouched.
+  *Two-step thinking budget (salvage):* When a thinking call is cut off at
+  the output limit (`done_reason=length`) while the model is still inside
+  its thinking phase, simply raising `num_predict` does not help — the model
+  just thinks longer and gets cut again. Instead the script follows the
+  official Qwen two-step pattern:
 
-  On small devices (e.g. a Jetson with unified memory) a very large boosted
+  1. **Call 1** runs with your `num_predict` as the thinking budget.
+  2. If it ends cut off mid-thinking, the reasoning collected so far is
+     appended to the conversation as a *closed* assistant message
+     (`<think>`…`</think>`) and **Call 2** runs with thinking
+     disabled and the full output budget for the final answer.
+  3. If Call 2 is also cut off, it is retried once with a larger
+     `num_predict` (capped by `--max-num-predict`), then the script fails
+     with a clear error.
+
+  With thinking enabled, `num_predict` therefore acts as the *thinking
+  budget*: tune it to how long the model should be allowed to ponder, and
+  the answer itself always gets the same budget again. Every salvage is
+  logged in yellow (thinking tokens of Call 1 vs. answer tokens of Call 2
+  and its duration), and the stats panel plus the final summary line show
+  an aggregate so you can tune the budget value.
+
+  *Other cut-offs:* If a call without thinking is cut off (e.g. a genuinely
+  long expansion answer), the script retries it once with `num_predict`
+  doubled (capped by the remaining context headroom and
+  `--max-num-predict`). Every automatic measure is printed in yellow and
+  counted in the stats panel and the final summary line. Escalations only
+  apply to the affected call; your CLI parameters stay untouched.
+
+  On small devices (e.g. a Jetson with unified memory) a very large
   `num_predict` can exhaust memory and crash the model runner. Set
-  `--max-num-predict 6144` (or lower) to cap the escalation at a value your
-  hardware can handle — if the cap is reached and the call still fails, the
-  script falls through to the think-off step and then fails with a clear
-  error instead of taking the server down.
+  `--max-num-predict 6144` (or lower) to cap all automatic retries at a
+  value your hardware can handle — if the cap is reached and the call still
+  fails, the script fails with a clear error instead of taking the server
+  down.
 
 ## Error Handling
 

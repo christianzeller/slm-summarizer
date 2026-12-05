@@ -39,6 +39,8 @@ try:
 except ImportError:
     sys.exit("Paket 'ollama' fehlt. Installation mit: uv sync")
 
+EM = chr(0x2014)
+
 THINK_RE = re.compile(r"<think[^>]*>.*?</think\s*>", re.DOTALL | re.IGNORECASE)
 OUTLINE_LINE_RE = re.compile(r"^\s*(\d+)\s*[.)]\s*(.+?)\s*$", re.MULTILINE)
 USAGE_KEYS = (
@@ -150,6 +152,9 @@ class Harness:
     thinking_now: bool = False
     auto_boosts: int = 0
     auto_think_offs: int = 0
+    salvage_calls: int = 0
+    salvage_answer_tokens: int = 0
+    salvage_seconds: float = 0.0
     call_active: bool = False
     last_activity: float = 0.0
 
@@ -273,11 +278,18 @@ class Harness:
                 f" · Automatik: {self.auto_boosts}x num_predict erhoeht, "
                 f"{self.auto_think_offs}x Thinking aus"
             )
+        salvage = ""
+        if self.salvage_calls:
+            salvage = (
+                f" · Salvage: {self.salvage_calls}x "
+                f"(Antwort-Call: {self.salvage_answer_tokens:,} tok, "
+                f"{self.salvage_seconds:.1f}s)"
+            )
         return (
             f"Aufrufe: {self.calls} · Prefill {self.prompt_tokens:,} tok @ "
             f"{avg_prompt_tps:.1f} tok/s · Output {self.output_tokens:,} tok @ "
             f"{avg_output_tps:.1f} tok/s · Ø TTFT {avg_ttft:.2f}s · "
-            f"Gesamtzeit {elapsed:.0f}s" + automation
+            f"Gesamtzeit {elapsed:.0f}s" + automation + salvage
         )
 
     def _build_render(self):
@@ -356,6 +368,12 @@ class Harness:
             "Output gesamt",
             f"[green]{self.output_tokens:,} tok[/green] @ [green]{avg_output_tps:.1f} tok/s[/green]",
         )
+        if self.salvage_calls:
+            grid.add_row(
+                "Salvage",
+                f"[yellow]{self.salvage_calls}x[/yellow] · Antwort-Call "
+                f"{self.salvage_answer_tokens:,} tok · {self.salvage_seconds:.1f}s",
+            )
         grid.add_row(
             "Letzter Aufruf",
             f"{self.last_label} — in {self.last_prompt_tokens:,} tok @ "
@@ -392,9 +410,16 @@ class Harness:
 class BudgetCutOff(RuntimeError):
     """done_reason=length: die Generierung wurde am Output-Limit abgeschnitten."""
 
-    def __init__(self, saw_thinking: bool):
+    def __init__(
+        self,
+        saw_thinking: bool,
+        thinking_text: str = "",
+        think_tokens: int = 0,
+    ):
         super().__init__("Antwort bei num_predict abgeschnitten (done_reason=length)")
         self.saw_thinking = saw_thinking
+        self.thinking_text = thinking_text
+        self.think_tokens = think_tokens
 
 
 class _DynamicRender:
@@ -433,6 +458,7 @@ class LLM:
         effective_predict = self.num_predict
         boost_tried = False
         think_off_tried = False
+        salvage_tried = False
         for attempt in range(1, self.max_retries + 1):
             think_enabled = (
                 bool(self._think_active)
@@ -445,7 +471,100 @@ class LLM:
                 return result
             except BudgetCutOff as exc:
                 last_error = exc
-                if not boost_tried:
+                if (
+                    exc.saw_thinking
+                    and exc.thinking_text
+                    and not salvage_tried
+                    and self._think_active is not None
+                ):
+                    salvage_tried = True
+                    self.ui.console.print(
+                        "[yellow]Automatik: Denkphase bei num_predict abgeschnitten "
+                        + EM
+                        + " Two-Step-Salvage fuer "
+                        + label
+                        + ": Call 2 haengt den Denktext als geschlossenen <think"
+                        + ">-Block an und erzeugt die Antwort mit vollem "
+                        "Output-Budget.[/yellow]"
+                    )
+                    try:
+                        result, salvage_elapsed = self._salvage_call(
+                            prompt, label, exc.thinking_text, effective_predict
+                        )
+                        self._record_salvage(exc.think_tokens, salvage_elapsed)
+                        self._apply_cooldown()
+                        return result
+                    except BudgetCutOff as exc2:
+                        last_error = exc2
+                        headroom = (
+                            self.num_ctx
+                            - estimate_tokens(
+                                prompt + exc.thinking_text, self.chars_per_token
+                            )
+                            - 512
+                        )
+                        target = min(self.num_predict * 2, headroom)
+                        if self.max_num_predict > 0:
+                            target = min(target, self.max_num_predict)
+                        if target > effective_predict:
+                            self.ui.console.print(
+                                "[yellow]Automatik: Salvage-Antwort ebenfalls "
+                                "abgeschnitten "
+                                + EM
+                                + " Retry mit num_predict "
+                                + str(target)
+                                + " (einmalig).[/yellow]"
+                            )
+                            try:
+                                result, salvage_elapsed = self._salvage_call(
+                                    prompt, label, exc.thinking_text, target
+                                )
+                                self._record_salvage(exc.think_tokens, salvage_elapsed)
+                                self._apply_cooldown()
+                                return result
+                            except Exception as exc3:
+                                last_error = exc3
+                        raise RuntimeError(
+                            "Two-Step-Salvage fehlgeschlagen: die Antwort wurde "
+                            "weiterhin bei num_predict abgeschnitten ("
+                            + str(last_error)
+                            + "). Dauerhafte Abhilfe: --num-predict erhoehen oder "
+                            "die Phase aus --think-phases nehmen."
+                        ) from exc2
+                    except Exception as exc2:
+                        message = str(exc2).lower()
+                        if self._think_active is not None and "think" in message:
+                            self._think_active = None
+                            self.ui.console.print(
+                                "[yellow]Server akzeptiert die 'think'-Option nicht "
+                                + EM
+                                + " wiederhole ohne sie.[/yellow]"
+                            )
+                            continue
+                        if not think_off_tried:
+                            think_off_tried = True
+                            self.ui.auto_think_offs += 1
+                            self.ui.console.print(
+                                "[yellow]Salvage-Call fehlgeschlagen ("
+                                + str(exc2)
+                                + ") "
+                                + EM
+                                + " wiederhole den Aufruf ohne Thinking (Phase: "
+                                + phase
+                                + ").[/yellow]"
+                            )
+                            continue
+                        last_error = exc2
+                        self.ui.console.print(
+                            "[red]Versuch "
+                            + str(attempt)
+                            + "/"
+                            + str(self.max_retries)
+                            + " fehlgeschlagen: "
+                            + str(last_error)
+                            + "[/red]"
+                        )
+                elif not boost_tried:
                     boost_tried = True
                     headroom = (
                         self.num_ctx
@@ -459,35 +578,66 @@ class LLM:
                         effective_predict = target
                         self.ui.auto_boosts += 1
                         self.ui.console.print(
-                            "[yellow]Automatik: done_reason=length — erhoehe "
-                            f"num_predict {self.num_predict} -> {target} fuer diesen "
-                            f"Aufruf ({label}).[/yellow]"
+                            "[yellow]Automatik: done_reason=length "
+                            + EM
+                            + " erhoehe num_predict "
+                            + str(self.num_predict)
+                            + " -> "
+                            + str(target)
+                            + " fuer diesen Aufruf ("
+                            + label
+                            + ").[/yellow]"
                         )
                         continue
-                if exc.saw_thinking and not think_off_tried and self._think_active is not None:
+                    self.ui.console.print(
+                        "[red]Versuch "
+                        + str(attempt)
+                        + "/"
+                        + str(self.max_retries)
+                        + " fehlgeschlagen: "
+                        + str(last_error)
+                        + "[/red]"
+                    )
+                elif exc.saw_thinking and not think_off_tried and self._think_active is not None:
                     think_off_tried = True
                     self.ui.auto_think_offs += 1
                     self.ui.console.print(
-                        f"[yellow]Automatik: Thinking fuer diesen Aufruf deaktiviert "
-                        f"(Phase: {phase}), da das Output-Budget von der Denkphase "
-                        f"aufgebraucht wurde.[/yellow]"
+                        "[yellow]Automatik: Thinking fuer diesen Aufruf deaktiviert "
+                        "(Phase: "
+                        + phase
+                        + "), da das Output-Budget von der Denkphase "
+                        "aufgebraucht wurde.[/yellow]"
                     )
                     continue
-                self.ui.console.print(
-                    f"[red]Versuch {attempt}/{self.max_retries} fehlgeschlagen: {last_error}[/red]"
-                )
+                else:
+                    self.ui.console.print(
+                        "[red]Versuch "
+                        + str(attempt)
+                        + "/"
+                        + str(self.max_retries)
+                        + " fehlgeschlagen: "
+                        + str(last_error)
+                        + "[/red]"
+                    )
             except Exception as exc:
                 message = str(exc).lower()
                 if self._think_active is not None and "think" in message:
                     self._think_active = None
                     self.ui.console.print(
-                        "[yellow]Server akzeptiert die 'think'-Option nicht — "
-                        "wiederhole ohne sie.[/yellow]"
+                        "[yellow]Server akzeptiert die 'think'-Option nicht "
+                        + EM
+                        + " wiederhole ohne sie.[/yellow]"
                     )
                     continue
                 last_error = exc
                 self.ui.console.print(
-                    f"[red]Versuch {attempt}/{self.max_retries} fehlgeschlagen: {last_error}[/red]"
+                    "[red]Versuch "
+                    + str(attempt)
+                    + "/"
+                    + str(self.max_retries)
+                    + " fehlgeschlagen: "
+                    + str(last_error)
+                    + "[/red]"
                 )
                 if "runner has unexpectedly stopped" in message:
                     self.ui.console.print(
@@ -531,16 +681,30 @@ class LLM:
         return SYSTEM_PROMPT
 
     def _stream_once(
-        self, prompt: str, label: str, num_predict: int, think_enabled: bool
+        self,
+        prompt: str,
+        label: str,
+        num_predict: int,
+        think_enabled: bool,
+        salvage_thinking: str | None = None,
     ) -> str:
-        self.ui.begin_call(label)
+        display_label = label + (" (Antwort)" if salvage_thinking else "")
+        self.ui.begin_call(display_label)
         start = time.monotonic()
+        messages: list[dict] = [
+            {"role": "system", "content": self._system_prompt(think_enabled)},
+            {"role": "user", "content": prompt},
+        ]
+        if salvage_thinking is not None:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": "<think" + ">\n" + salvage_thinking.strip() + "\n</think" + ">\n\n",
+                }
+            )
         kwargs: dict = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": self._system_prompt(think_enabled)},
-                {"role": "user", "content": prompt},
-            ],
+            "messages": messages,
             "options": {"num_ctx": self.num_ctx, "num_predict": num_predict},
             "stream": True,
         }
@@ -549,6 +713,7 @@ class LLM:
 
         ttft: float | None = None
         parts: list[str] = []
+        thinking_parts: list[str] = []
         usage: dict = {}
         done_reason: str | None = None
         saw_thinking = False
@@ -566,6 +731,7 @@ class LLM:
                     if ttft is None:
                         ttft = time.monotonic() - start
                     saw_thinking = True
+                    thinking_parts.append(thinking)
                     self.ui.think_token(thinking)
                 if content:
                     if ttft is None:
@@ -581,18 +747,42 @@ class LLM:
                 usage,
                 elapsed,
                 ttft,
-                estimate_tokens(prompt, self.chars_per_token),
-                label,
+                estimate_tokens(prompt + (salvage_thinking or ""), self.chars_per_token),
+                display_label,
             )
         text = strip_think("".join(parts))
         if not text:
             if done_reason == "length":
-                raise BudgetCutOff(saw_thinking)
+                raise BudgetCutOff(
+                    saw_thinking,
+                    thinking_text="".join(thinking_parts),
+                    think_tokens=self.ui.current_think_tokens,
+                )
             raise RuntimeError(
                 "leere Antwort vom Modell"
                 + (" (nur Denkphase empfangen, kein Antwortinhalt)" if saw_thinking else "")
             )
         return text
+
+    def _salvage_call(
+        self, prompt: str, label: str, thinking_text: str, num_predict: int
+    ) -> tuple[str, float]:
+        start = time.monotonic()
+        result = self._stream_once(
+            prompt, label, num_predict, False, salvage_thinking=thinking_text
+        )
+        return result, time.monotonic() - start
+
+    def _record_salvage(self, think_tokens: int, elapsed_s: float) -> None:
+        self.ui.salvage_calls += 1
+        self.ui.salvage_answer_tokens += self.ui.last_output_tokens
+        self.ui.salvage_seconds += elapsed_s
+        self.ui.console.print(
+            "[yellow]Salvage "
+            + EM
+            + f" Call 1 (Denken): {think_tokens} tok, Call 2 (Antwort): "
+            f"{self.ui.last_output_tokens} tok, {elapsed_s:.1f}s[/yellow]"
+        )
 
 
 def chunk_text(text: str, max_chars: int, overlap_chars: int) -> list[str]:
