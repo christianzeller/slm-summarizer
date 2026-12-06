@@ -90,16 +90,18 @@ THINK_HINT = (
     " Think briefly - at most a few sentences - before answering."
 )
 
-EXPAND_PROMPT = """Based on the CONTENT, write the section "{title}" of a detailed summary of a document.
-Description of this section: {description}
-Complete outline (for orientation only — write ONLY the section "{title}"):
+EXPAND_PROMPT = """You write one section of a detailed summary of a document.
+Complete outline (for orientation only — write ONLY the requested section):
 {outline}
 Write in {language}, roughly {min_words} to {max_words} words, as flowing Markdown text.
-Start with the heading "## {title}".
+Start with the heading "## " followed by the exact section title.
 Use all relevant facts from the CONTENT, invent nothing new. Do not repeat the outline itself, no meta-commentary.
 {goal_block}
 --- CONTENT ---
 {summaries}
+--- REQUESTED SECTION ---
+Title: {title}
+Description: {description}
 """
 
 
